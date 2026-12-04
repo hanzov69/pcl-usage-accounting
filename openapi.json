@@ -1,0 +1,1589 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "usage-accounting",
+    "version": "0.1.0",
+    "description": "The routes usage-accounting serves. Every path is relative to the mount the host assigns, and the host serves this document rebased under it at <mount>/openapi.json. Money is a whole number of micros, millionths of the currency unit."
+  },
+  "paths": {
+    "/status": {
+      "get": {
+        "operationId": "read-status",
+        "summary": "What the module runs on",
+        "description": "The settings in force and what an administrator still has to set up: prices, reviews and prints attributed to nobody. The host takes view_resource on the module's instance before this is called.",
+        "responses": {
+          "200": {
+            "description": "The status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/summary": {
+      "get": {
+        "operationId": "read-summary",
+        "summary": "Usage and cost by person, printer or material",
+        "description": "The settled prints the filter matches, grouped by one dimension, costliest first. A summary by group counts a print under the group its person was in when it ended. A summary by material counts a print once per material it consumed. The host takes view_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "by",
+            "in": "query",
+            "required": false,
+            "description": "What to group by. Absent means person.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "person",
+                "group",
+                "printer",
+                "material"
+              ]
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Only prints that ended at or after this RFC 3339 time.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Only prints that ended before this RFC 3339 time.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "required": false,
+            "description": "Only one person's prints, by subject such as user:ana. An empty value answers the prints attributed to nobody.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "device_id",
+            "in": "query",
+            "required": false,
+            "description": "Only one printer's prints.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "review",
+            "in": "query",
+            "required": false,
+            "description": "Only prints in this review state.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "none",
+                "pending",
+                "resolved"
+              ]
+            }
+          },
+          {
+            "name": "charge_to",
+            "in": "query",
+            "required": false,
+            "description": "Only prints whose cost counts against the person, or against the farm's overhead.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user",
+                "overhead"
+              ]
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "required": false,
+            "description": "true answers only prints that did not finish.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The summary.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/jobs": {
+      "get": {
+        "operationId": "list-jobs",
+        "summary": "One page of prints",
+        "description": "The prints the filter matches, newest first, with what each consumed and cost. A caller who may not operate the module is answered only their own prints, on this route and on every other report. The host takes view_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Only prints that ended at or after this RFC 3339 time.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Only prints that ended before this RFC 3339 time.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "required": false,
+            "description": "Only one person's prints, by subject such as user:ana. An empty value answers the prints attributed to nobody.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "device_id",
+            "in": "query",
+            "required": false,
+            "description": "Only one printer's prints.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "review",
+            "in": "query",
+            "required": false,
+            "description": "Only prints in this review state.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "none",
+                "pending",
+                "resolved"
+              ]
+            }
+          },
+          {
+            "name": "charge_to",
+            "in": "query",
+            "required": false,
+            "description": "Only prints whose cost counts against the person, or against the farm's overhead.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user",
+                "overhead"
+              ]
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "required": false,
+            "description": "true answers only prints that did not finish.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          },
+          {
+            "name": "open",
+            "in": "query",
+            "required": false,
+            "description": "true includes prints still on the bed.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many prints one page answers, at most 500. Absent means 100.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "How many prints to skip.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of prints.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/jobs/{id}": {
+      "get": {
+        "operationId": "read-job",
+        "summary": "One print",
+        "description": "One print with what it consumed and every change a person made to it. An id the ledger does not hold is refused with JOB_NOT_FOUND. The host takes view_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The print's id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The print.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobDetail"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "adjust-job",
+        "summary": "Reassign or review a print",
+        "description": "Reassigns a settled print to another person, moves its cost between the person and the farm's overhead, or resolves a pending review. Each field that changes is recorded with who changed it. A print still on the bed is refused with JOB_NOT_SETTLED. The host takes operate_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The print's id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "How many fields changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Changed"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/claims": {
+      "put": {
+        "operationId": "claim-print",
+        "summary": "Say who a print belongs to",
+        "description": "For another extension, such as a queue, that starts prints for people: the audit trail names the extension, and this names the person. Name the print by exactly one of job_id, command_id and device_id; device_id claims the next print on that printer. A print that has already ended is reassigned at once, unless the audit trail named a person for it or an administrator assigned it. Otherwise the claim waits for the print to end. A claim is used once and is dropped after seven days. The host takes operate_resource on the module's instance before this is called.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Claim"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What became of the claim.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Claimed"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/jobs/{id}/lines/{line}/material": {
+      "put": {
+        "operationId": "set-line-material",
+        "summary": "Say which filament a print consumed",
+        "description": "Records the maker and the product of the filament one line of a settled print consumed, which a printer does not report, and prices the line again by the rule that now matches. The change is recorded with who made it. Empty names put the line back to what the printer reported. A line the print does not have is refused with LINE_NOT_FOUND. The host takes operate_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The print's id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "line",
+            "in": "path",
+            "required": true,
+            "description": "The line's id.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Filament"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The print as it now reads.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/groups/refresh": {
+      "post": {
+        "operationId": "refresh-groups",
+        "summary": "Give earlier prints a group",
+        "description": "Gives every settled print that has no group the group its person is in now, as the groups extension answers it. A print that already has a group keeps it, since the group a print was made under is history. It is what to run after installing the groups extension or after first putting people in groups. The host takes operate_resource on the module's instance before this is called.",
+        "responses": {
+          "200": {
+            "description": "How many prints were given a group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stamped"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/export": {
+      "get": {
+        "operationId": "export-jobs",
+        "summary": "The prints as CSV",
+        "description": "The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown. The host takes view_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Only prints that ended at or after this RFC 3339 time.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Only prints that ended before this RFC 3339 time.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "required": false,
+            "description": "Only one person's prints, by subject such as user:ana. An empty value answers the prints attributed to nobody.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "device_id",
+            "in": "query",
+            "required": false,
+            "description": "Only one printer's prints.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "review",
+            "in": "query",
+            "required": false,
+            "description": "Only prints in this review state.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "none",
+                "pending",
+                "resolved"
+              ]
+            }
+          },
+          {
+            "name": "charge_to",
+            "in": "query",
+            "required": false,
+            "description": "Only prints whose cost counts against the person, or against the farm's overhead.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user",
+                "overhead"
+              ]
+            }
+          },
+          {
+            "name": "failed",
+            "in": "query",
+            "required": false,
+            "description": "true answers only prints that did not finish.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The CSV.",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/prices": {
+      "get": {
+        "operationId": "list-prices",
+        "summary": "The price book",
+        "description": "The price rules in force, newest first, and the retired ones too when asked. The host takes view_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "retired",
+            "in": "query",
+            "required": false,
+            "description": "true includes retired rules.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The price book.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PriceBook"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      },
+      "post": {
+        "operationId": "add-price",
+        "summary": "Add a price rule",
+        "description": "Writes a rule into the price book. A rule in force that sets exactly the same fields is retired, so a new price replaces the old one. Prints already in the ledger keep the price they were given. The host takes operate_resource on the module's instance before this is called.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRule"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The rule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rule"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/prices/{id}": {
+      "delete": {
+        "operationId": "retire-price",
+        "summary": "Retire a price rule",
+        "description": "Takes a rule out of force. Lines it already priced keep their price. A rule that is not in force is refused with RULE_NOT_FOUND. The host takes operate_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The rule's id.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Retired."
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/prices/apply": {
+      "post": {
+        "operationId": "apply-prices",
+        "summary": "Price the unpriced lines",
+        "description": "Gives every line no rule had priced the price the book holds for it now. It is what to run after writing the first prices, since prints made before then were recorded without one. The host takes operate_resource on the module's instance before this is called.",
+        "responses": {
+          "200": {
+            "description": "How many lines were priced.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Applied"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/printers": {
+      "get": {
+        "operationId": "list-printers",
+        "summary": "The printers and their default owners",
+        "description": "Every printer the module may see, with the person its prints belong to when nobody is named for one. The host takes view_resource on the module's instance before this is called.",
+        "responses": {
+          "200": {
+            "description": "The printers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Printers"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/printers/{id}/owner": {
+      "put": {
+        "operationId": "set-printer-owner",
+        "summary": "Set a printer's default owner",
+        "description": "Sets the person a printer's prints belong to when nobody is named for one, such as a print started at the printer's own screen. An empty subject clears it. Prints already in the ledger are not changed. The host takes operate_resource on the module's instance before this is called.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The printer's id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Owner"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The default owner now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerSet"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    },
+    "/people": {
+      "get": {
+        "operationId": "list-people",
+        "summary": "The people the module knows",
+        "description": "The people of the server when its directory lists them, and everybody the module has seen start a print or open its page. The host takes view_resource on the module's instance before this is called.",
+        "responses": {
+          "200": {
+            "description": "The people.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/People"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Refusal": {
+        "type": "object",
+        "description": "One refusal, as RFC 9457 names it. The client SDK reads this shape: code reaches ApiError.code and detail reaches ApiError.message.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "about:blank, because this module publishes no page per code."
+          },
+          "status": {
+            "type": "integer",
+            "description": "The HTTP status, repeated in the body."
+          },
+          "code": {
+            "type": "string",
+            "description": "The module's own code. It is outside the core's registry, so it starts with the module's short name.",
+            "enum": [
+              "materials/ACCESS_UNKNOWN",
+              "materials/BUSY",
+              "materials/IMPORT_RUNNING",
+              "materials/INVALID_QUERY",
+              "materials/LOCATIONS_FULL",
+              "materials/LOCATION_INVALID",
+              "materials/LOCATION_TAKEN",
+              "materials/MATERIAL_INVALID",
+              "materials/MATERIAL_IN_USE",
+              "materials/MERGE_REFUSED",
+              "materials/NOT_FOUND",
+              "materials/NOT_OPERATOR",
+              "materials/NOT_REPORTED",
+              "materials/NO_PRINCIPAL",
+              "materials/SHELF_FULL",
+              "materials/SPOOL_ARCHIVED",
+              "materials/SPOOL_ASSIGNED",
+              "materials/SPOOL_INVALID",
+              "materials/SPOOL_ON_ANOTHER_TOOL",
+              "materials/STORE_FAILED",
+              "materials/TOOL_REFUSED"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "description": "What went wrong, in one English phrase that never varies."
+          },
+          "detail": {
+            "type": "string",
+            "description": "What went wrong this time."
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "What the code fills in."
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Whether sending the same request again could work."
+          }
+        },
+        "required": [
+          "type",
+          "status",
+          "code",
+          "title",
+          "detail",
+          "params",
+          "retryable"
+        ]
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "currency": {
+            "type": "string",
+            "description": "The currency code every price is in."
+          },
+          "failed_policy": {
+            "type": "string",
+            "description": "Who pays for a print that did not finish.",
+            "enum": [
+              "charge_user",
+              "overhead",
+              "review"
+            ]
+          },
+          "principal": {
+            "type": "string",
+            "description": "Who the host says is calling."
+          },
+          "sees_all": {
+            "type": "boolean",
+            "description": "Whether the caller sees everybody's prints. false means they see only their own, and the counts below are zero."
+          },
+          "price_rules": {
+            "type": "integer",
+            "description": "How many price rules are in force."
+          },
+          "unpriced_grams": {
+            "type": "number",
+            "description": "The grams recorded that no rule has priced."
+          },
+          "pending_review": {
+            "type": "integer",
+            "description": "How many prints wait for an administrator's review."
+          },
+          "unassigned_prints": {
+            "type": "integer",
+            "description": "How many prints are attributed to nobody."
+          }
+        },
+        "required": [
+          "currency",
+          "failed_policy",
+          "principal",
+          "sees_all",
+          "price_rules",
+          "unpriced_grams",
+          "pending_review",
+          "unassigned_prints"
+        ],
+        "description": "What the module runs on, and what is left to set up."
+      },
+      "SummaryRow": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The person's subject, the group's name, the printer's id or the material type. Empty is nobody or no group, and #overhead is the farm's overhead."
+          },
+          "label": {
+            "type": "string",
+            "description": "The printer's name in a summary by printer."
+          },
+          "prints": {
+            "type": "integer",
+            "description": "How many prints the group holds."
+          },
+          "failed": {
+            "type": "integer",
+            "description": "How many of them did not finish."
+          },
+          "grams": {
+            "type": "number",
+            "description": "What they consumed, in grams."
+          },
+          "unpriced_grams": {
+            "type": "number",
+            "description": "The part of it no rule priced, which cost_micros leaves out."
+          },
+          "cost_micros": {
+            "type": "integer",
+            "description": "What they cost, in millionths of the currency unit."
+          },
+          "unknown_usage": {
+            "type": "integer",
+            "description": "How many of the prints have no usage recorded."
+          }
+        },
+        "required": [
+          "key",
+          "prints",
+          "failed",
+          "grams",
+          "unpriced_grams",
+          "cost_micros",
+          "unknown_usage"
+        ]
+      },
+      "Summary": {
+        "type": "object",
+        "properties": {
+          "by": {
+            "type": "string",
+            "description": "What the rows are grouped by.",
+            "enum": [
+              "person",
+              "group",
+              "printer",
+              "material"
+            ]
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency code the costs are in."
+          },
+          "rows": {
+            "type": "array",
+            "description": "The groups, costliest first.",
+            "items": {
+              "$ref": "#/components/schemas/SummaryRow"
+            }
+          }
+        },
+        "required": [
+          "by",
+          "currency",
+          "rows"
+        ]
+      },
+      "Line": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The line's id, which names it when its filament is set."
+          },
+          "brand": {
+            "type": "string",
+            "description": "The maker a person said the filament was. A printer reports none."
+          },
+          "name": {
+            "type": "string",
+            "description": "The product a person said the filament was."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The tool's id in the printer's tool tree."
+          },
+          "material": {
+            "type": "string",
+            "description": "The material type, such as PLA."
+          },
+          "material_uuid": {
+            "type": "string",
+            "description": "The OpenPrintTag material the printer read, if any."
+          },
+          "mm": {
+            "type": "number",
+            "description": "The filament fed, in millimetres."
+          },
+          "grams": {
+            "type": "number",
+            "description": "Its weight in grams."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where the millimetres came from.",
+            "enum": [
+              "odometer",
+              "job_total",
+              "slicer_estimate"
+            ]
+          },
+          "priced": {
+            "type": "boolean",
+            "description": "Whether a rule priced the line."
+          },
+          "rule_id": {
+            "type": "integer",
+            "description": "The rule that priced it."
+          },
+          "micros_per_gram": {
+            "type": "integer",
+            "description": "The price of one gram when the print ended, in millionths of the currency unit."
+          },
+          "cost_micros": {
+            "type": "integer",
+            "description": "What the line cost, in millionths of the currency unit. Zero for an unpriced line."
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency code the cost is in."
+          }
+        },
+        "required": [
+          "id",
+          "tool",
+          "material",
+          "mm",
+          "grams",
+          "source",
+          "priced",
+          "cost_micros"
+        ]
+      },
+      "Job": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "description": "The id the host gives the print."
+          },
+          "device_id": {
+            "type": "string",
+            "description": "The printer."
+          },
+          "device_name": {
+            "type": "string",
+            "description": "The printer's name when the print ended."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "The file's name as the printer shows it."
+          },
+          "path": {
+            "type": "string",
+            "description": "The file on the printer's storage."
+          },
+          "started": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the host first saw the print."
+          },
+          "ended": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it stopped. Absent for a print still on the bed."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "finished, failed, cancelled or unknown. Empty for a print still on the bed."
+          },
+          "progress": {
+            "type": "number",
+            "description": "The last percentage the printer reported."
+          },
+          "time_printing_s": {
+            "type": "integer",
+            "description": "How long the printer says it printed, in seconds."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The person the print is attributed to. Empty is nobody."
+          },
+          "group_name": {
+            "type": "string",
+            "description": "The group the person was in when the print ended. Absent for none."
+          },
+          "attribution": {
+            "type": "string",
+            "description": "How it came to be attributed.",
+            "enum": [
+              "audit",
+              "extension",
+              "printer_default",
+              "manual",
+              "none"
+            ]
+          },
+          "charge_to": {
+            "type": "string",
+            "description": "Whether its cost counts against the person or the farm's overhead.",
+            "enum": [
+              "user",
+              "overhead"
+            ]
+          },
+          "review": {
+            "type": "string",
+            "description": "Whether an administrator still has to look at it.",
+            "enum": [
+              "none",
+              "pending",
+              "resolved"
+            ]
+          },
+          "grams": {
+            "type": "number",
+            "description": "What it consumed in all, in grams."
+          },
+          "cost_micros": {
+            "type": "integer",
+            "description": "What it cost in all, in millionths of the currency unit."
+          },
+          "unpriced": {
+            "type": "boolean",
+            "description": "Whether some of what it consumed has no price."
+          },
+          "lines": {
+            "type": "array",
+            "description": "What each tool consumed.",
+            "items": {
+              "$ref": "#/components/schemas/Line"
+            }
+          }
+        },
+        "required": [
+          "job_id",
+          "device_id",
+          "device_name",
+          "display_name",
+          "started",
+          "outcome",
+          "progress",
+          "subject",
+          "attribution",
+          "charge_to",
+          "review",
+          "grams",
+          "cost_micros",
+          "unpriced",
+          "lines"
+        ]
+      },
+      "JobPage": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "integer",
+            "description": "How many prints the filter matches in all."
+          },
+          "jobs": {
+            "type": "array",
+            "description": "One page of them, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/Job"
+            }
+          }
+        },
+        "required": [
+          "total",
+          "jobs"
+        ]
+      },
+      "Adjustment": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the change was made."
+          },
+          "by": {
+            "type": "string",
+            "description": "Who made it."
+          },
+          "field": {
+            "type": "string",
+            "description": "What was changed.",
+            "enum": [
+              "subject",
+              "charge_to",
+              "review",
+              "material"
+            ]
+          },
+          "old": {
+            "type": "string",
+            "description": "The value before."
+          },
+          "new": {
+            "type": "string",
+            "description": "The value after."
+          },
+          "note": {
+            "type": "string",
+            "description": "Why, in the person's words."
+          }
+        },
+        "required": [
+          "at",
+          "by",
+          "field",
+          "old",
+          "new"
+        ]
+      },
+      "JobDetail": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/Job"
+          },
+          "adjustments": {
+            "type": "array",
+            "description": "The changes made to the print, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/Adjustment"
+            }
+          }
+        },
+        "required": [
+          "job",
+          "adjustments"
+        ]
+      },
+      "JobChange": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "The person the print now belongs to. An empty string makes it nobody's."
+          },
+          "charge_to": {
+            "type": "string",
+            "description": "Who its cost counts against.",
+            "enum": [
+              "user",
+              "overhead"
+            ]
+          },
+          "resolve": {
+            "type": "boolean",
+            "description": "true marks a pending review as looked at."
+          },
+          "note": {
+            "type": "string",
+            "description": "Why, kept with the change."
+          }
+        },
+        "required": [],
+        "description": "What to change on a settled print. A field left out is left as it is."
+      },
+      "Claim": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "The person the print belongs to, by subject such as user:ana."
+          },
+          "job_id": {
+            "type": "string",
+            "description": "The print, by the id the host gave it."
+          },
+          "command_id": {
+            "type": "string",
+            "description": "The command that started the print."
+          },
+          "device_id": {
+            "type": "string",
+            "description": "A printer. The claim is for the next print on it."
+          }
+        },
+        "required": [
+          "subject"
+        ],
+        "description": "Who a print belongs to, named by exactly one of job_id, command_id and device_id."
+      },
+      "Claimed": {
+        "type": "object",
+        "properties": {
+          "applied": {
+            "type": "boolean",
+            "description": "Whether a print that had already ended was reassigned."
+          },
+          "pending": {
+            "type": "boolean",
+            "description": "Whether the claim waits for its print to end."
+          },
+          "job_id": {
+            "type": "string",
+            "description": "The print the claim was about, when it had already ended."
+          }
+        },
+        "required": [
+          "applied",
+          "pending"
+        ]
+      },
+      "Filament": {
+        "type": "object",
+        "properties": {
+          "brand": {
+            "type": "string",
+            "description": "The maker. Empty puts the line back to what the printer reported."
+          },
+          "name": {
+            "type": "string",
+            "description": "The product."
+          }
+        },
+        "required": [],
+        "description": "Which filament a line consumed, by its maker and product."
+      },
+      "Stamped": {
+        "type": "object",
+        "properties": {
+          "stamped": {
+            "type": "integer",
+            "description": "How many prints were given a group."
+          }
+        },
+        "required": [
+          "stamped"
+        ]
+      },
+      "Changed": {
+        "type": "object",
+        "properties": {
+          "changed": {
+            "type": "integer",
+            "description": "How many fields changed."
+          }
+        },
+        "required": [
+          "changed"
+        ]
+      },
+      "Rule": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The rule's id."
+          },
+          "material_uuid": {
+            "type": "string",
+            "description": "One exact material of the OpenPrintTag catalogue."
+          },
+          "brand": {
+            "type": "string",
+            "description": "The maker."
+          },
+          "name": {
+            "type": "string",
+            "description": "The product line."
+          },
+          "type": {
+            "type": "string",
+            "description": "The material type, such as PLA."
+          },
+          "micros_per_gram": {
+            "type": "integer",
+            "description": "The price of one gram, in millionths of the currency unit."
+          },
+          "micros_per_kg": {
+            "type": "integer",
+            "description": "The price of one kilogram, in millionths of the currency unit."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the rule was written."
+          },
+          "created_by": {
+            "type": "string",
+            "description": "Who wrote it."
+          },
+          "retired_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was taken out of force. Absent for a rule in force."
+          }
+        },
+        "required": [
+          "id",
+          "micros_per_gram",
+          "micros_per_kg",
+          "created_at"
+        ]
+      },
+      "PriceBook": {
+        "type": "object",
+        "properties": {
+          "currency": {
+            "type": "string",
+            "description": "The currency code the prices are in."
+          },
+          "rules": {
+            "type": "array",
+            "description": "The rules, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/Rule"
+            }
+          }
+        },
+        "required": [
+          "currency",
+          "rules"
+        ]
+      },
+      "NewRule": {
+        "type": "object",
+        "properties": {
+          "material_uuid": {
+            "type": "string",
+            "description": "One exact material of the OpenPrintTag catalogue."
+          },
+          "brand": {
+            "type": "string",
+            "description": "The maker."
+          },
+          "name": {
+            "type": "string",
+            "description": "The product line."
+          },
+          "type": {
+            "type": "string",
+            "description": "The material type, such as PLA."
+          },
+          "micros_per_kg": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The price of one kilogram, in millionths of the currency unit."
+          }
+        },
+        "required": [
+          "micros_per_kg"
+        ],
+        "description": "A price rule. It matches a material on every field it sets, and a rule that sets none is the default price."
+      },
+      "Applied": {
+        "type": "object",
+        "properties": {
+          "priced": {
+            "type": "integer",
+            "description": "How many lines were given a price."
+          }
+        },
+        "required": [
+          "priced"
+        ]
+      },
+      "Printer": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The printer's id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "model": {
+            "type": "string",
+            "description": "Its model."
+          },
+          "connected": {
+            "type": "boolean",
+            "description": "Whether it is connected now."
+          },
+          "default_owner": {
+            "type": "string",
+            "description": "The person its prints belong to when nobody is named for one. Empty is none."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "connected",
+          "default_owner"
+        ]
+      },
+      "Printers": {
+        "type": "object",
+        "properties": {
+          "printers": {
+            "type": "array",
+            "description": "The printers, by name.",
+            "items": {
+              "$ref": "#/components/schemas/Printer"
+            }
+          }
+        },
+        "required": [
+          "printers"
+        ]
+      },
+      "Owner": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "The person, by subject such as user:ana. An empty string clears the default owner."
+          }
+        },
+        "required": [
+          "subject"
+        ]
+      },
+      "OwnerSet": {
+        "type": "object",
+        "properties": {
+          "default_owner": {
+            "type": "string",
+            "description": "The printer's default owner now."
+          }
+        },
+        "required": [
+          "default_owner"
+        ]
+      },
+      "Person": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "The person's subject, user:<id>."
+          },
+          "name": {
+            "type": "string",
+            "description": "Their display name. Empty when the module has only seen their subject."
+          }
+        },
+        "required": [
+          "subject",
+          "name"
+        ]
+      },
+      "People": {
+        "type": "object",
+        "properties": {
+          "people": {
+            "type": "array",
+            "description": "The people, by name.",
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            }
+          }
+        },
+        "required": [
+          "people"
+        ]
+      }
+    },
+    "responses": {
+      "Refused": {
+        "description": "The module refused the call. The code says which rule it met.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Refusal"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,123 @@
+# The one manifest for both halves of usage-accounting: the Go process in
+# main.go and the browser bundle under ui/.
+#
+# The namespace is absent on purpose. The host derives it from the repository
+# address the operator installed, so no module can name another module's
+# address. For this module that is com.github.aux.hanzov69.pcl-usage-accounting.
+
+name: usage-accounting
+# The kind the one instance is declared under. It offers the service runtime,
+# which is what a module with a process needs. The browser half is declared
+# beside it, as `service.assets`.
+kind: sink
+version: 0.1.0
+license: OCL v1.1 + Micro v1 + NoSaaS v1 + SWAtt v1
+title: Usage Accounting
+summary: Tracks the filament every print consumed, who printed it and what it cost, and reports usage and cost per person, printer and material.
+codeowner: MrChristian
+# The module wire major the process half speaks.
+contract_major: 1
+# Where the fragment describing the routes is, inside this repository.
+openapi: openapi.json
+platforms:
+  - linux_amd64
+  - linux_arm64
+  - darwin_amd64
+  - darwin_arm64
+  - windows_amd64
+
+# The Prusa Connect versions this release runs on, and the calls of the host
+# it makes. 0.1.0-beta.2 is the release it was built and tested against.
+require:
+  core: ">=0.1.0-beta.2"
+  core-device.list: "*"
+  core-device.get: "*"
+  core-bus.subscribe: "*"
+  core-storage.stat: "*"
+
+# The ledger is a database of the module's own, on the engine the operator
+# chose for the server.
+needs:
+  database: true
+
+# Every setting this module reads. The host applies every default, writes the
+# `config:` block of the instance over it key by key, and sends the result on
+# plugin.configure before the first request arrives.
+#
+#   resources:
+#     sink:
+#       usage-accounting:
+#         config:
+#           currency: EUR
+#           failed_print_policy: review
+options:
+  - key: currency
+    type: string
+    default: "USD"
+    summary: The currency code every price is written in and every cost is shown in, such as USD or EUR.
+  - key: failed_print_policy
+    type: string
+    default: "charge_user"
+    summary: Who pays for a print that failed or was cancelled. charge_user charges the person, overhead charges the farm, review charges the person and holds the print for an administrator.
+
+# What the module does with nobody behind it. It follows every printer and
+# the event stream to meter what each print consumes, and reads the audit
+# trail to learn who started each print.
+permissions:
+  # read the printers and the event stream: each print that starts and ends,
+  # and the odometer of each tool while it runs
+  - observe
+  # read the slicer's figures of a file the server sends to a printer, so a
+  # print on a printer that measures nothing is entered from the estimate
+  - read_storage
+  # read who authorized the command that started a print. Without it on a
+  # printer, that printer's prints are attributed to its default owner or to
+  # nobody. The install does not grant this one: grant the module the manager
+  # role on each printer, or on the organization, to switch it on
+  - view_audit
+
+# The extension that holds groups, when it is installed. This module asks it
+# which group a person is in when their print ends, and counts the print
+# under that group. Without it every report but the one by group is the same.
+suggest:
+  com.github.aux.hanzov69.pcl-access-groups: "Puts people in groups, so usage and cost can be reported per group"
+calls:
+  - com.github.aux.hanzov69.pcl-access-groups
+
+# Ask whether the person calling may operate this kind of module, which is
+# how an administrator of the ledger is told from a person who sees only
+# their own prints and costs.
+checks:
+  - operate_resource
+
+# List the people of the server, so an administrator can pick a printer's
+# default owner and reassign a print by name. A server that signs people in
+# through an identity provider lists nobody, and the module then offers the
+# people it has seen print.
+list_people: true
+
+# What the module tells other modules: one event for each print entered in
+# the ledger, with who it belongs to, what it consumed and what it cost.
+events:
+  recorded: recorded
+
+ui:
+  # The built bundle's entry, relative to the bundle root.
+  entry: ui/index.js
+  # The range of @prusa/connect-ui this bundle was built against. The app
+  # refuses a bundle its own version falls outside of.
+  library: ">=0.0.1 <1.0.0"
+  contributes:
+    # The whole of what this bundle may register. Every entry here has one
+    # `host.register` call behind it in ui/src/index.ts.
+    pages:
+      - path: usage
+        title: Accounting
+    # Who the print on a printer's bed belongs to, on the printer's card in
+    # the listing and under the header of its page.
+    device_card:
+      - id: owner
+        title: Print owner
+    device_header:
+      - id: owner
+        title: Print owner

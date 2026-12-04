@@ -1,0 +1,960 @@
+// Package ledger is the module's database: the prints, what each consumed
+// and cost, the price book, and the changes people made afterwards.
+//
+// Every statement is written once for both engines. Times are RFC 3339 text
+// in UTC on both, and placeholders are $n, which SQLite and Postgres both
+// read.
+package ledger
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
+	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
+)
+
+// textTime keeps every fraction digit, so the text orders as time.
+const textTime = "2006-01-02T15:04:05.000000000Z07:00"
+
+// commandsKept is how long an authorization is kept to be joined to a print.
+const commandsKept = 30 * 24 * time.Hour
+
+// ErrNoJob reports a print the ledger does not hold.
+var ErrNoJob = errors.New("ledger: no such print")
+
+// ErrNotSettled reports a change asked of a print still on the bed.
+var ErrNotSettled = errors.New("ledger: the print has not ended")
+
+// ErrNoLine reports a usage line the print does not have.
+var ErrNoLine = errors.New("ledger: the print has no such line")
+
+// ErrNoRule reports a price rule the book does not hold, or one already
+// retired.
+var ErrNoRule = errors.New("ledger: no such price rule")
+
+// Store is the ledger on one database handle.
+type Store struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+// New returns the ledger on db. now is the clock, time.Now outside a test.
+func New(db *sql.DB, now func() time.Time) *Store {
+	return &Store{db: db, now: now}
+}
+
+func at(when time.Time) string { return when.UTC().Format(textTime) }
+
+func parse(text string) time.Time {
+	when, _ := time.Parse(textTime, text)
+
+	return when
+}
+
+// Start is a print as it began.
+type Start struct {
+	JobID, DeviceID, DeviceName, DeviceJobID string
+	Path, DisplayName, CommandID             string
+	Started                                  time.Time
+}
+
+// OpenJob records a print that began. A print already held is left as it
+// is, so a frame read twice changes nothing.
+func (s *Store) OpenJob(ctx context.Context, j Start) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO jobs (job_id, device_id, device_name, device_job_id, path, display_name, command_id, started_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (job_id) DO NOTHING`,
+		j.JobID, j.DeviceID, j.DeviceName, j.DeviceJobID, j.Path, j.DisplayName, j.CommandID, at(j.Started))
+	if err != nil {
+		return fmt.Errorf("open print %s: %w", j.JobID, err)
+	}
+
+	return nil
+}
+
+// Settlement is a print as it ended, with what it consumed and cost and who
+// it belongs to.
+type Settlement struct {
+	Start
+
+	Ended         time.Time
+	Outcome       string
+	Progress      float64
+	TimePrintingS *int64
+	Subject       string
+	Attribution   charge.Source
+	ChargeTo      charge.Target
+	Review        charge.Review
+	// GroupID and GroupName are the group the person was in when the print
+	// ended, zero and empty for none.
+	GroupID   int64
+	GroupName string
+	Lines     []PricedLine
+}
+
+// PricedLine is one usage line with the price it was given. RuleID is zero
+// and Priced false for a line no rule matched.
+type PricedLine struct {
+	usage.Line
+
+	// ID is the line's id in the ledger, zero for one not stored yet.
+	ID int64
+	// Brand and Name are the maker and the product a person said the
+	// filament was. A printer reports neither.
+	Brand, Name string
+
+	Priced        bool
+	RuleID        int64
+	MicrosPerGram int64
+	CostMicros    int64
+	Currency      string
+}
+
+// SettleJob records how a print ended, in one transaction, and clears the
+// meters of its printer. It answers false for a print that was already
+// settled, which is left as it is: a frame read twice must not double a
+// charge or undo a person's later change.
+func (s *Store) SettleJob(ctx context.Context, j Settlement) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("settle print %s: %w", j.JobID, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	var ended sql.NullString
+
+	err = tx.QueryRowContext(ctx, `SELECT ended_at FROM jobs WHERE job_id = $1`, j.JobID).Scan(&ended)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// The start was never seen: the module was installed, or lost its
+		// place in the stream, while the print ran.
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO jobs (job_id, device_id, device_name, device_job_id, path, display_name, command_id, started_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			j.JobID, j.DeviceID, j.DeviceName, j.DeviceJobID, j.Path, j.DisplayName, j.CommandID, at(j.Started))
+	case err == nil && ended.Valid:
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("settle print %s: %w", j.JobID, err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE jobs SET ended_at = $2, outcome = $3, progress = $4, time_printing_s = $5,
+			subject = $6, attribution = $7, charge_to = $8, review = $9, group_id = $10, group_name = $11
+		WHERE job_id = $1`,
+		j.JobID, at(j.Ended), j.Outcome, j.Progress, j.TimePrintingS,
+		j.Subject, string(j.Attribution), string(j.ChargeTo), string(j.Review), j.GroupID, j.GroupName)
+	if err != nil {
+		return false, fmt.Errorf("settle print %s: %w", j.JobID, err)
+	}
+
+	for _, l := range j.Lines {
+		var rule, price, cost any
+		if l.Priced {
+			rule, price, cost = l.RuleID, l.MicrosPerGram, l.CostMicros
+		}
+
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO usage_lines (job_id, tool, material_type, material_uuid, mm, grams, source,
+				rule_id, micros_per_gram, cost_micros, currency)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+			j.JobID, l.Tool, l.Material, l.MaterialUUID, l.MM, l.Grams, string(l.Source),
+			rule, price, cost, l.Currency)
+		if err != nil {
+			return false, fmt.Errorf("record what print %s consumed: %w", j.JobID, err)
+		}
+	}
+
+	if _, err = tx.ExecContext(ctx, `DELETE FROM meters WHERE device_id = $1`, j.DeviceID); err != nil {
+		return false, fmt.Errorf("clear the meters of %s: %w", j.DeviceID, err)
+	}
+
+	if err = tx.Commit(); err != nil {
+		return false, fmt.Errorf("settle print %s: %w", j.JobID, err)
+	}
+
+	return true, nil
+}
+
+// SetOpenOwner records who a print on the bed belongs to, as far as is known
+// while it runs, so a report can show it before the print ends. The print's
+// end decides it for good. A print that has ended is left as it is.
+func (s *Store) SetOpenOwner(ctx context.Context, jobID, subject string, source charge.Source) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE jobs SET subject = $2, attribution = $3 WHERE job_id = $1 AND ended_at IS NULL`,
+		jobID, subject, string(source))
+	if err != nil {
+		return fmt.Errorf("record who print %s belongs to: %w", jobID, err)
+	}
+
+	return nil
+}
+
+// SetOpenOwnerByCommand does the same for the print on the bed that a
+// command started, for an authorization read after the print began.
+func (s *Store) SetOpenOwnerByCommand(ctx context.Context, commandID, subject string) error {
+	if commandID == "" {
+		return nil
+	}
+
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE jobs SET subject = $2, attribution = 'audit' WHERE command_id = $1 AND ended_at IS NULL`,
+		commandID, subject)
+	if err != nil {
+		return fmt.Errorf("record who started the print of command %s: %w", commandID, err)
+	}
+
+	return nil
+}
+
+// OpenJobOn answers the print on a printer's bed, and false when the ledger
+// holds none. The newest one is answered when a settle frame was missed and
+// two are open.
+func (s *Store) OpenJobOn(ctx context.Context, deviceID string) (Start, bool, error) {
+	var (
+		j       Start
+		started string
+	)
+
+	err := s.db.QueryRowContext(ctx, `
+		SELECT job_id, device_id, device_name, device_job_id, path, display_name, command_id, started_at
+		FROM jobs WHERE device_id = $1 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1`, deviceID).
+		Scan(&j.JobID, &j.DeviceID, &j.DeviceName, &j.DeviceJobID, &j.Path, &j.DisplayName, &j.CommandID, &started)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Start{}, false, nil
+	}
+
+	if err != nil {
+		return Start{}, false, fmt.Errorf("read the print on %s: %w", deviceID, err)
+	}
+
+	j.Started = parse(started)
+
+	return j, true, nil
+}
+
+// Meter is what one tool has fed during the print on its printer.
+type Meter struct {
+	DeviceID, Tool, JobID string
+	usage.Meter
+}
+
+// PutMeter stores one tool's meter, replacing the one held for that tool.
+func (s *Store) PutMeter(ctx context.Context, m Meter) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO meters (device_id, tool, job_id, last_e, last_id, mm) VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (device_id, tool) DO UPDATE SET
+			job_id = excluded.job_id, last_e = excluded.last_e, last_id = excluded.last_id, mm = excluded.mm`,
+		m.DeviceID, m.Tool, m.JobID, m.Last.E, m.Last.ID, m.MM)
+	if err != nil {
+		return fmt.Errorf("store the meter of %s tool %s: %w", m.DeviceID, m.Tool, err)
+	}
+
+	return nil
+}
+
+// Meters answers the meters of one printer, by tool.
+func (s *Store) Meters(ctx context.Context, deviceID string) (map[string]Meter, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT tool, job_id, last_e, last_id, mm FROM meters WHERE device_id = $1`, deviceID)
+	if err != nil {
+		return nil, fmt.Errorf("read the meters of %s: %w", deviceID, err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	out := map[string]Meter{}
+
+	for rows.Next() {
+		var (
+			m  = Meter{DeviceID: deviceID}
+			e  sql.NullFloat64
+			id sql.NullInt64
+		)
+
+		if err = rows.Scan(&m.Tool, &m.JobID, &e, &id, &m.MM); err != nil {
+			return nil, fmt.Errorf("read the meters of %s: %w", deviceID, err)
+		}
+
+		if e.Valid {
+			m.Last.E = &e.Float64
+		}
+
+		if id.Valid {
+			m.Last.ID = &id.Int64
+		}
+
+		out[m.Tool] = m
+	}
+
+	return out, rows.Err()
+}
+
+// ClearMeters drops the meters of one printer.
+func (s *Store) ClearMeters(ctx context.Context, deviceID string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM meters WHERE device_id = $1`, deviceID); err != nil {
+		return fmt.Errorf("clear the meters of %s: %w", deviceID, err)
+	}
+
+	return nil
+}
+
+// Authorized records who authorized a command, and prunes the ones too old
+// to be joined to a print.
+func (s *Store) Authorized(ctx context.Context, commandID, subject string) error {
+	now := s.now()
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO commands (command_id, subject, seen_at) VALUES ($1, $2, $3)
+		ON CONFLICT (command_id) DO UPDATE SET subject = excluded.subject`,
+		commandID, subject, at(now))
+	if err != nil {
+		return fmt.Errorf("record who authorized %s: %w", commandID, err)
+	}
+
+	if _, err = s.db.ExecContext(ctx, `DELETE FROM commands WHERE seen_at < $1`, at(now.Add(-commandsKept))); err != nil {
+		return fmt.Errorf("prune old authorizations: %w", err)
+	}
+
+	return nil
+}
+
+// AuthorizedBy answers who authorized a command, and empty when the audit
+// trail named nobody for it.
+func (s *Store) AuthorizedBy(ctx context.Context, commandID string) (string, error) {
+	if commandID == "" {
+		return "", nil
+	}
+
+	var subject string
+
+	err := s.db.QueryRowContext(ctx, `SELECT subject FROM commands WHERE command_id = $1`, commandID).Scan(&subject)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("read who authorized %s: %w", commandID, err)
+	}
+
+	return subject, nil
+}
+
+// Rule is one line of the price book as stored.
+type Rule struct {
+	pricing.Rule
+
+	CreatedAt time.Time
+	CreatedBy string
+	RetiredAt *time.Time
+}
+
+// Rules answers the price book: the rules in force, and the retired ones too
+// when retired is true, newest first.
+func (s *Store) Rules(ctx context.Context, retired bool) ([]Rule, error) {
+	query := `SELECT id, material_uuid, brand, name, type, micros_per_gram, created_at, created_by, retired_at
+		FROM price_rules`
+	if !retired {
+		query += ` WHERE retired_at IS NULL`
+	}
+
+	rows, err := s.db.QueryContext(ctx, query+` ORDER BY id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("read the price book: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var out []Rule
+
+	for rows.Next() {
+		var (
+			r        Rule
+			created  string
+			retiredT sql.NullString
+		)
+
+		if err = rows.Scan(&r.ID, &r.MaterialUUID, &r.Brand, &r.Name, &r.Type, &r.MicrosPerGram,
+			&created, &r.CreatedBy, &retiredT); err != nil {
+			return nil, fmt.Errorf("read the price book: %w", err)
+		}
+
+		r.CreatedAt = parse(created)
+
+		if retiredT.Valid {
+			when := parse(retiredT.String)
+			r.RetiredAt = &when
+		}
+
+		out = append(out, r)
+	}
+
+	return out, rows.Err()
+}
+
+// Book answers the rules in force, in the form pricing.Resolve reads.
+func (s *Store) Book(ctx context.Context) ([]pricing.Rule, error) {
+	rules, err := s.Rules(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]pricing.Rule, len(rules))
+	for i, r := range rules {
+		out[i] = r.Rule
+	}
+
+	return out, nil
+}
+
+// AddRule writes a rule into the price book, and retires any rule in force
+// that matches on exactly the same fields: a new price for PLA replaces the
+// old one and does not sit beside it.
+func (s *Store) AddRule(ctx context.Context, r pricing.Rule, by string) (Rule, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Rule{}, fmt.Errorf("add a price rule: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	now := s.now()
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE price_rules SET retired_at = $5
+		WHERE retired_at IS NULL AND LOWER(material_uuid) = LOWER($1) AND LOWER(brand) = LOWER($2)
+			AND LOWER(name) = LOWER($3) AND LOWER(type) = LOWER($4)`,
+		r.MaterialUUID, r.Brand, r.Name, r.Type, at(now))
+	if err != nil {
+		return Rule{}, fmt.Errorf("retire the rule this one replaces: %w", err)
+	}
+
+	out := Rule{Rule: r, CreatedAt: now, CreatedBy: by}
+
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO price_rules (material_uuid, brand, name, type, micros_per_gram, created_at, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		r.MaterialUUID, r.Brand, r.Name, r.Type, r.MicrosPerGram, at(now), by).Scan(&out.ID)
+	if err != nil {
+		return Rule{}, fmt.Errorf("add a price rule: %w", err)
+	}
+
+	if err = tx.Commit(); err != nil {
+		return Rule{}, fmt.Errorf("add a price rule: %w", err)
+	}
+
+	return out, nil
+}
+
+// RetireRule takes a rule out of force. Lines it already priced keep their
+// price.
+func (s *Store) RetireRule(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE price_rules SET retired_at = $2 WHERE id = $1 AND retired_at IS NULL`, id, at(s.now()))
+	if err != nil {
+		return fmt.Errorf("retire price rule %d: %w", id, err)
+	}
+
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNoRule
+	}
+
+	return nil
+}
+
+// PriceUnpriced gives every line no rule had priced the price the book holds
+// for it now, in the currency named, and answers how many it priced. It is
+// what an operator runs after writing the first prices, since prints made
+// before then were recorded without one.
+func (s *Store) PriceUnpriced(ctx context.Context, currency string) (int, error) {
+	book, err := s.Book(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("price the unpriced lines: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	type unpriced struct {
+		id                              int64
+		materialType, uuid, brand, name string
+		grams                           float64
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, material_type, material_uuid, brand, name, grams FROM usage_lines WHERE micros_per_gram IS NULL`)
+	if err != nil {
+		return 0, fmt.Errorf("read the unpriced lines: %w", err)
+	}
+
+	var lines []unpriced
+
+	for rows.Next() {
+		var l unpriced
+		if err = rows.Scan(&l.id, &l.materialType, &l.uuid, &l.brand, &l.name, &l.grams); err != nil {
+			_ = rows.Close()
+
+			return 0, fmt.Errorf("read the unpriced lines: %w", err)
+		}
+
+		lines = append(lines, l)
+	}
+
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, fmt.Errorf("read the unpriced lines: %w", err)
+	}
+
+	priced := 0
+
+	for _, l := range lines {
+		rule, ok := pricing.Resolve(book, pricing.Material{
+			MaterialUUID: l.uuid, Type: l.materialType, Brand: l.brand, Name: l.name,
+		})
+		if !ok {
+			continue
+		}
+
+		_, err = tx.ExecContext(ctx, `
+			UPDATE usage_lines SET rule_id = $2, micros_per_gram = $3, cost_micros = $4, currency = $5
+			WHERE id = $1 AND micros_per_gram IS NULL`,
+			l.id, rule.ID, rule.MicrosPerGram, pricing.Cost(l.grams, rule.MicrosPerGram), currency)
+		if err != nil {
+			return 0, fmt.Errorf("price line %d: %w", l.id, err)
+		}
+
+		priced++
+	}
+
+	if err = tx.Commit(); err != nil {
+		return 0, fmt.Errorf("price the unpriced lines: %w", err)
+	}
+
+	return priced, nil
+}
+
+// PrinterDefault answers the default owner of a printer, empty for none.
+func (s *Store) PrinterDefault(ctx context.Context, deviceID string) (string, error) {
+	var subject string
+
+	err := s.db.QueryRowContext(ctx,
+		`SELECT subject FROM printer_defaults WHERE device_id = $1`, deviceID).Scan(&subject)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("read the default owner of %s: %w", deviceID, err)
+	}
+
+	return subject, nil
+}
+
+// PrinterDefaults answers every printer's default owner, by printer.
+func (s *Store) PrinterDefaults(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT device_id, subject FROM printer_defaults`)
+	if err != nil {
+		return nil, fmt.Errorf("read the default owners: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	out := map[string]string{}
+
+	for rows.Next() {
+		var device, subject string
+		if err = rows.Scan(&device, &subject); err != nil {
+			return nil, fmt.Errorf("read the default owners: %w", err)
+		}
+
+		out[device] = subject
+	}
+
+	return out, rows.Err()
+}
+
+// SetPrinterDefault sets the default owner of a printer, and clears it for
+// an empty subject.
+func (s *Store) SetPrinterDefault(ctx context.Context, deviceID, subject, by string) error {
+	var err error
+
+	if subject == "" {
+		_, err = s.db.ExecContext(ctx, `DELETE FROM printer_defaults WHERE device_id = $1`, deviceID)
+	} else {
+		_, err = s.db.ExecContext(ctx, `
+			INSERT INTO printer_defaults (device_id, subject, updated_at, updated_by) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (device_id) DO UPDATE SET
+				subject = excluded.subject, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+			deviceID, subject, at(s.now()), by)
+	}
+
+	if err != nil {
+		return fmt.Errorf("set the default owner of %s: %w", deviceID, err)
+	}
+
+	return nil
+}
+
+// Change is what a person asks to change on a settled print. A nil field is
+// left as it is.
+type Change struct {
+	// Subject reassigns the print. An empty subject makes it nobody's.
+	Subject *string
+	// ChargeTo moves its cost between the person and the farm's overhead.
+	ChargeTo *charge.Target
+	// Resolve marks a pending review as looked at.
+	Resolve bool
+	Note    string
+	// As is how a reassigned print is then attributed. Empty is manual, a
+	// person's own change.
+	As charge.Source
+	// GroupID and GroupName are the group of the person the print is
+	// reassigned to, which the print takes with them.
+	GroupID   int64
+	GroupName string
+}
+
+// Adjust applies a change to a settled print and records each field it
+// changed, with who changed it. It answers how many fields changed.
+func (s *Store) Adjust(ctx context.Context, jobID, by string, c Change) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("adjust print %s: %w", jobID, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		ended                             sql.NullString
+		subject, attribution, to, reviewS string
+	)
+
+	err = tx.QueryRowContext(ctx,
+		`SELECT ended_at, subject, attribution, charge_to, review FROM jobs WHERE job_id = $1`, jobID).
+		Scan(&ended, &subject, &attribution, &to, &reviewS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNoJob
+	}
+
+	if err != nil {
+		return 0, fmt.Errorf("adjust print %s: %w", jobID, err)
+	}
+
+	if !ended.Valid {
+		return 0, ErrNotSettled
+	}
+
+	type edit struct{ field, column, old, next string }
+
+	var edits []edit
+
+	if c.Subject != nil && *c.Subject != subject {
+		as := c.As
+		if as == "" {
+			as = charge.SourceManual
+		}
+
+		edits = append(edits,
+			edit{"subject", "subject", subject, *c.Subject},
+			edit{"", "attribution", attribution, string(as)},
+			edit{"", "group_name", "", c.GroupName})
+
+		// The id is a number and the edits above are text, so it is written
+		// on its own.
+		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET group_id = $2 WHERE job_id = $1`, jobID, c.GroupID); err != nil {
+			return 0, fmt.Errorf("adjust print %s: %w", jobID, err)
+		}
+	}
+
+	if c.ChargeTo != nil && string(*c.ChargeTo) != to {
+		edits = append(edits, edit{"charge_to", "charge_to", to, string(*c.ChargeTo)})
+	}
+
+	if c.Resolve && reviewS == string(charge.ReviewPending) {
+		edits = append(edits, edit{"review", "review", reviewS, string(charge.ReviewResolved)})
+	}
+
+	changed := 0
+	now := at(s.now())
+
+	for _, e := range edits {
+		// The column is one of the literals above, never a caller's text.
+		//nolint:gosec // see the comment.
+		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET `+e.column+` = $2 WHERE job_id = $1`, jobID, e.next); err != nil {
+			return 0, fmt.Errorf("adjust print %s: %w", jobID, err)
+		}
+
+		if e.field == "" {
+			continue
+		}
+
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO adjustments (job_id, changed_at, actor, field, old_value, new_value, note)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)`, jobID, now, by, e.field, e.old, e.next, c.Note)
+		if err != nil {
+			return 0, fmt.Errorf("record the change to print %s: %w", jobID, err)
+		}
+
+		changed++
+	}
+
+	if err = tx.Commit(); err != nil {
+		return 0, fmt.Errorf("adjust print %s: %w", jobID, err)
+	}
+
+	return changed, nil
+}
+
+// Person is somebody the module has seen.
+type Person struct {
+	Subject, Name string
+	LastSeen      time.Time
+}
+
+// SeePerson records that a person exists, and their name when one is given.
+// A name already held is kept when none is given.
+func (s *Store) SeePerson(ctx context.Context, subject, name string) error {
+	if subject == "" {
+		return nil
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO people (subject, name, last_seen) VALUES ($1, $2, $3)
+		ON CONFLICT (subject) DO UPDATE SET
+			name = CASE WHEN excluded.name = '' THEN people.name ELSE excluded.name END,
+			last_seen = excluded.last_seen`,
+		subject, name, at(s.now()))
+	if err != nil {
+		return fmt.Errorf("record %s: %w", subject, err)
+	}
+
+	return nil
+}
+
+// People answers everybody the module has seen, by name and then subject.
+func (s *Store) People(ctx context.Context) ([]Person, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT subject, name, last_seen FROM people ORDER BY LOWER(name), subject`)
+	if err != nil {
+		return nil, fmt.Errorf("read the people: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var out []Person
+
+	for rows.Next() {
+		var (
+			p    Person
+			seen string
+		)
+
+		if err = rows.Scan(&p.Subject, &p.Name, &seen); err != nil {
+			return nil, fmt.Errorf("read the people: %w", err)
+		}
+
+		p.LastSeen = parse(seen)
+		out = append(out, p)
+	}
+
+	return out, rows.Err()
+}
+
+// Value answers a value the module kept for itself, empty when it kept none.
+func (s *Store) Value(ctx context.Context, key string) (string, error) {
+	var value string
+
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM kv WHERE key = $1`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", key, err)
+	}
+
+	return value, nil
+}
+
+// SetValue keeps a value for the module.
+func (s *Store) SetValue(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO kv (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key, value)
+	if err != nil {
+		return fmt.Errorf("keep %s: %w", key, err)
+	}
+
+	return nil
+}
+
+// placeholders writes $from, $from+1 … for n values.
+func placeholders(from, n int) string {
+	var b strings.Builder
+
+	for i := range n {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+
+		fmt.Fprintf(&b, "$%d", from+i)
+	}
+
+	return b.String()
+}
+
+// SetLineMaterial records which filament one line of a settled print
+// consumed, by its maker and product, and prices the line again by the rule
+// that now matches it, in the currency named. The line keeps no price when
+// no rule matches. The change is recorded with who made it. Empty names put
+// the line back to what the printer reported.
+//
+// A print keeps the price it was given when it ended, except here: saying
+// what the filament was is a correction to the print, and its cost follows.
+func (s *Store) SetLineMaterial(ctx context.Context, jobID string, lineID int64, brand, name, by, currency string,
+) error {
+	book, err := s.Book(ctx)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("set the filament of print %s: %w", jobID, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	var ended sql.NullString
+
+	err = tx.QueryRowContext(ctx, `SELECT ended_at FROM jobs WHERE job_id = $1`, jobID).Scan(&ended)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoJob
+	}
+
+	if err != nil {
+		return fmt.Errorf("set the filament of print %s: %w", jobID, err)
+	}
+
+	if !ended.Valid {
+		return ErrNotSettled
+	}
+
+	var (
+		materialType, uuid, oldBrand, oldName string
+		grams                                 float64
+	)
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT material_type, material_uuid, brand, name, grams FROM usage_lines WHERE id = $1 AND job_id = $2`,
+		lineID, jobID).Scan(&materialType, &uuid, &oldBrand, &oldName, &grams)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoLine
+	}
+
+	if err != nil {
+		return fmt.Errorf("set the filament of print %s: %w", jobID, err)
+	}
+
+	var rule, price, cost any
+
+	if found, ok := pricing.Resolve(book, pricing.Material{
+		MaterialUUID: uuid, Type: materialType, Brand: brand, Name: name,
+	}); ok {
+		rule, price, cost = found.ID, found.MicrosPerGram, pricing.Cost(grams, found.MicrosPerGram)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE usage_lines SET brand = $2, name = $3, rule_id = $4, micros_per_gram = $5, cost_micros = $6, currency = $7
+		WHERE id = $1`, lineID, brand, name, rule, price, cost, currency)
+	if err != nil {
+		return fmt.Errorf("set the filament of print %s: %w", jobID, err)
+	}
+
+	if oldBrand != brand || oldName != name {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO adjustments (job_id, changed_at, actor, field, old_value, new_value, note)
+			VALUES ($1, $2, $3, 'material', $4, $5, '')`,
+			jobID, at(s.now()), by, product(oldBrand, oldName), product(brand, name))
+		if err != nil {
+			return fmt.Errorf("record the change to print %s: %w", jobID, err)
+		}
+	}
+
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("set the filament of print %s: %w", jobID, err)
+	}
+
+	return nil
+}
+
+// product writes a maker and a product as one name.
+func product(brand, name string) string {
+	return strings.TrimSpace(brand + " " + name)
+}
+
+// StampGroups gives every settled print that has no group the group its
+// person is in now, as the lookup answers it, and answers how many prints it
+// stamped. A print that already has a group keeps it: the group a print was
+// made under is history. It is what an operator runs after installing the
+// groups extension, or after putting people in groups for the first time.
+func (s *Store) StampGroups(ctx context.Context, groupOf func(ctx context.Context, subject string) (int64, string),
+) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT subject FROM jobs WHERE group_id = 0 AND subject <> '' AND ended_at IS NOT NULL`)
+	if err != nil {
+		return 0, fmt.Errorf("read the people whose prints have no group: %w", err)
+	}
+
+	var subjects []string
+
+	for rows.Next() {
+		var subject string
+		if err = rows.Scan(&subject); err != nil {
+			_ = rows.Close()
+
+			return 0, fmt.Errorf("read the people whose prints have no group: %w", err)
+		}
+
+		subjects = append(subjects, subject)
+	}
+
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, fmt.Errorf("read the people whose prints have no group: %w", err)
+	}
+
+	stamped := 0
+
+	for _, subject := range subjects {
+		id, name := groupOf(ctx, subject)
+		if id == 0 {
+			continue
+		}
+
+		res, execErr := s.db.ExecContext(ctx, `
+			UPDATE jobs SET group_id = $2, group_name = $3
+			WHERE subject = $1 AND group_id = 0 AND ended_at IS NOT NULL`, subject, id, name)
+		if execErr != nil {
+			return 0, fmt.Errorf("stamp the prints of %s: %w", subject, execErr)
+		}
+
+		n, _ := res.RowsAffected()
+		stamped += int(n)
+	}
+
+	return stamped, nil
+}

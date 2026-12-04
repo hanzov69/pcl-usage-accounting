@@ -1,0 +1,673 @@
+package routes_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prusa3d/prusa-connect/sdk/accessapi"
+
+	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
+	"github.com/hanzov69/pcl-usage-accounting/internal/dbtest"
+	"github.com/hanzov69/pcl-usage-accounting/internal/follow"
+	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
+	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
+	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/routes"
+	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
+)
+
+var day = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+type fleet []follow.Printer
+
+func (f fleet) Printers() []follow.Printer { return f }
+
+type directory struct {
+	people []accessapi.Person
+	err    error
+}
+
+func (d directory) People(context.Context) ([]accessapi.Person, error) { return d.people, d.err }
+
+// served is the routes on a fresh ledger holding two settled prints and one
+// on the bed.
+func served(t *testing.T, db *sql.DB, people routes.Directory) (http.Handler, *ledger.Store) {
+	t.Helper()
+
+	ctx := context.Background()
+	store := ledger.New(db, func() time.Time { return day.Add(24 * time.Hour) })
+
+	rule, err := store.AddRule(ctx, pricing.Rule{Type: "PLA", MicrosPerGram: 25_000}, "user:admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	settle := func(j ledger.Settlement) {
+		if _, err = store.SettleJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	settle(ledger.Settlement{
+		Start: ledger.Start{JobID: "a", DeviceID: "p1", DeviceName: "Left", DisplayName: "bracket.bgcode", Started: day},
+		Ended: day.Add(time.Hour), Outcome: "finished", Progress: 100,
+		Subject: "user:ana", Attribution: charge.SourceAudit, ChargeTo: charge.TargetUser, Review: charge.ReviewNone,
+		Lines: []ledger.PricedLine{
+			{Line: usage.Line{Tool: "0", Material: "PLA", MM: 33_500, Grams: 100, Source: usage.SourceOdometer},
+				Priced: true, RuleID: rule.ID, MicrosPerGram: 25_000, CostMicros: 2_500_000, Currency: "EUR"},
+			{Line: usage.Line{Tool: "1", Material: "PETG", MM: 3_000, Grams: 9.5, Source: usage.SourceOdometer}},
+		},
+	})
+	settle(ledger.Settlement{
+		Start: ledger.Start{JobID: "b", DeviceID: "p2", DeviceName: "Right", DisplayName: "vase.bgcode", Started: day.Add(2 * time.Hour)},
+		Ended: day.Add(3 * time.Hour), Outcome: "failed", Progress: 30,
+		Attribution: charge.SourceNone, ChargeTo: charge.TargetUser, Review: charge.ReviewPending,
+	})
+
+	if err = store.OpenJob(ctx, ledger.Start{JobID: "c", DeviceID: "p1", Started: day.Add(4 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := routes.New(store,
+		fleet{{ID: "p1", Name: "Left", Connected: true}, {ID: "p2", Name: "Right"}},
+		people,
+		func() follow.Settings { return follow.Settings{Currency: "EUR", Policy: charge.PolicyReview} },
+		// bo is in the Shop, and nobody else is in a group.
+		func(_ context.Context, subject string) groups.Group {
+			if subject == "user:bo" {
+				return groups.Group{ID: 2, Name: "Shop"}
+			}
+
+			return groups.Group{}
+		},
+		nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	return handler, store
+}
+
+func call(t *testing.T, h http.Handler, method, target, body string, into any) *httptest.ResponseRecorder {
+	t.Helper()
+
+	recorder := httptest.NewRecorder()
+	h.ServeHTTP(recorder, httptest.NewRequest(method, target, strings.NewReader(body)))
+
+	if into != nil {
+		if err := json.Unmarshal(recorder.Body.Bytes(), into); err != nil {
+			t.Fatalf("%s %s answered %d and not JSON: %v\n%s", method, target, recorder.Code, err, recorder.Body)
+		}
+	}
+
+	return recorder
+}
+
+// refused checks a refusal by its code, which is what a client branches on.
+func refused(t *testing.T, recorder *httptest.ResponseRecorder, status int, reason string) {
+	t.Helper()
+
+	var problem struct {
+		Code string `json:"code"`
+	}
+
+	_ = json.Unmarshal(recorder.Body.Bytes(), &problem)
+
+	if recorder.Code != status || !strings.HasSuffix(problem.Code, reason) ||
+		!strings.HasPrefix(problem.Code, routes.Namespace) {
+		t.Errorf("answered %d with code %q, want %d and %s", recorder.Code, problem.Code, status, reason)
+	}
+}
+
+func TestStatusAndSummary(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, _ := served(t, db, nil)
+
+		var status struct {
+			Currency      string  `json:"currency"`
+			FailedPolicy  string  `json:"failed_policy"`
+			PriceRules    int     `json:"price_rules"`
+			UnpricedGrams float64 `json:"unpriced_grams"`
+			PendingReview int     `json:"pending_review"`
+			Unassigned    int     `json:"unassigned_prints"`
+		}
+
+		call(t, h, http.MethodGet, "/status", "", &status)
+
+		if status.Currency != "EUR" || status.FailedPolicy != "review" || status.PriceRules != 1 ||
+			status.UnpricedGrams != 9.5 || status.PendingReview != 1 || status.Unassigned != 1 {
+			t.Errorf("the status reads %+v", status)
+		}
+
+		var summary struct {
+			By   string `json:"by"`
+			Rows []struct {
+				Key        string  `json:"key"`
+				Prints     int     `json:"prints"`
+				Grams      float64 `json:"grams"`
+				CostMicros int64   `json:"cost_micros"`
+			} `json:"rows"`
+		}
+
+		call(t, h, http.MethodGet, "/summary", "", &summary)
+
+		if summary.By != "person" || len(summary.Rows) != 2 || summary.Rows[0].Key != "user:ana" ||
+			summary.Rows[0].Grams != 109.5 || summary.Rows[0].CostMicros != 2_500_000 || summary.Rows[1].Key != "" {
+			t.Errorf("the summary reads %+v", summary)
+		}
+
+		call(t, h, http.MethodGet, "/summary?by=printer&from=2026-12-01T10:30:00Z", "", &summary)
+
+		if len(summary.Rows) != 1 || summary.Rows[0].Key != "p2" {
+			t.Errorf("the summary by printer from 10:30 reads %+v", summary)
+		}
+
+		refused(t, call(t, h, http.MethodGet, "/summary?by=colour", "", nil), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, call(t, h, http.MethodGet, "/summary?from=yesterday", "", nil), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, call(t, h, http.MethodGet, "/nothing", "", nil), http.StatusNotFound, "ROUTE_NOT_FOUND")
+	})
+}
+
+func TestJobsAreListedReadAndAdjusted(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, _ := served(t, db, nil)
+
+		var page struct {
+			Total int `json:"total"`
+			Jobs  []struct {
+				JobID      string  `json:"job_id"`
+				Grams      float64 `json:"grams"`
+				CostMicros int64   `json:"cost_micros"`
+				Unpriced   bool    `json:"unpriced"`
+			} `json:"jobs"`
+		}
+
+		call(t, h, http.MethodGet, "/jobs", "", &page)
+
+		if page.Total != 2 || len(page.Jobs) != 2 || page.Jobs[0].JobID != "b" || page.Jobs[1].Grams != 109.5 ||
+			page.Jobs[1].CostMicros != 2_500_000 || !page.Jobs[1].Unpriced {
+			t.Errorf("the listing reads %+v", page)
+		}
+
+		call(t, h, http.MethodGet, "/jobs?open=true&limit=1", "", &page)
+
+		if page.Total != 3 || len(page.Jobs) != 1 || page.Jobs[0].JobID != "c" {
+			t.Errorf("the listing with the print on the bed reads %+v", page)
+		}
+
+		call(t, h, http.MethodGet, "/jobs?subject=", "", &page)
+
+		if page.Total != 1 || page.Jobs[0].JobID != "b" {
+			t.Errorf("nobody's prints read %+v", page)
+		}
+
+		var changed struct {
+			Changed int `json:"changed"`
+		}
+
+		recorder := call(t, h, http.MethodPatch, "/jobs/b",
+			`{"subject":"user:bo","charge_to":"overhead","resolve":true,"note":"nozzle clog"}`, &changed)
+		if recorder.Code != http.StatusOK || changed.Changed != 3 {
+			t.Fatalf("the change answered %d, %+v", recorder.Code, changed)
+		}
+
+		var detail struct {
+			Job struct {
+				Subject     string `json:"subject"`
+				Attribution string `json:"attribution"`
+				ChargeTo    string `json:"charge_to"`
+				Review      string `json:"review"`
+			} `json:"job"`
+			Adjustments []struct {
+				Field string `json:"field"`
+				New   string `json:"new"`
+				Note  string `json:"note"`
+			} `json:"adjustments"`
+		}
+
+		call(t, h, http.MethodGet, "/jobs/b", "", &detail)
+
+		if detail.Job.Subject != "user:bo" || detail.Job.Attribution != "manual" || detail.Job.ChargeTo != "overhead" ||
+			detail.Job.Review != "resolved" || len(detail.Adjustments) != 3 || detail.Adjustments[0].Note != "nozzle clog" {
+			t.Errorf("the changed print reads %+v", detail)
+		}
+
+		refused(t, call(t, h, http.MethodGet, "/jobs/zzz", "", nil), http.StatusNotFound, "JOB_NOT_FOUND")
+		refused(t, call(t, h, http.MethodPatch, "/jobs/zzz", `{"resolve":true}`, nil), http.StatusNotFound, "JOB_NOT_FOUND")
+		refused(t, call(t, h, http.MethodPatch, "/jobs/c", `{"subject":"user:bo"}`, nil), http.StatusConflict, "JOB_NOT_SETTLED")
+		refused(t, call(t, h, http.MethodPatch, "/jobs/b", `{"charge_to":"nobody"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, call(t, h, http.MethodPatch, "/jobs/b", `{"owner":"user:bo"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+	})
+}
+
+func TestThePriceBookIsWrittenPerKilogram(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, _ := served(t, db, nil)
+
+		var rule struct {
+			ID            int64  `json:"id"`
+			Type          string `json:"type"`
+			MicrosPerGram int64  `json:"micros_per_gram"`
+			MicrosPerKg   int64  `json:"micros_per_kg"`
+		}
+
+		// 32.00 per kilogram.
+		recorder := call(t, h, http.MethodPost, "/prices", `{"type":" petg ","micros_per_kg":32000000}`, &rule)
+		if recorder.Code != http.StatusCreated || rule.Type != "PETG" || rule.MicrosPerGram != 32_000 || rule.MicrosPerKg != 32_000_000 {
+			t.Fatalf("the new rule answered %d, %+v", recorder.Code, rule)
+		}
+
+		var applied struct {
+			Priced int `json:"priced"`
+		}
+
+		call(t, h, http.MethodPost, "/prices/apply", "", &applied)
+
+		if applied.Priced != 1 {
+			t.Errorf("%d lines were priced, want the one PETG line", applied.Priced)
+		}
+
+		var book struct {
+			Currency string `json:"currency"`
+			Rules    []struct {
+				ID int64 `json:"id"`
+			} `json:"rules"`
+		}
+
+		call(t, h, http.MethodGet, "/prices", "", &book)
+
+		if book.Currency != "EUR" || len(book.Rules) != 2 || book.Rules[0].ID != rule.ID {
+			t.Errorf("the book reads %+v", book)
+		}
+
+		if recorder = call(t, h, http.MethodDelete, "/prices/"+jsonNumber(rule.ID), "", nil); recorder.Code != http.StatusNoContent {
+			t.Errorf("retiring the rule answered %d", recorder.Code)
+		}
+
+		refused(t, call(t, h, http.MethodDelete, "/prices/"+jsonNumber(rule.ID), "", nil), http.StatusNotFound, "RULE_NOT_FOUND")
+		refused(t, call(t, h, http.MethodDelete, "/prices/abc", "", nil), http.StatusNotFound, "RULE_NOT_FOUND")
+		refused(t, call(t, h, http.MethodPost, "/prices", `{"type":"PLA"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, call(t, h, http.MethodPost, "/prices", `{"type":"PLA","micros_per_kg":-1}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+	})
+}
+
+func jsonNumber(n int64) string {
+	b, _ := json.Marshal(n)
+
+	return string(b)
+}
+
+func TestPrintersAndPeople(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, store := served(t, db, directory{people: []accessapi.Person{{Subject: "user:ana", Name: "Ana Ng", Kind: "user"}}})
+
+		var owner struct {
+			DefaultOwner string `json:"default_owner"`
+		}
+
+		call(t, h, http.MethodPut, "/printers/p2/owner", `{"subject":"user:lab"}`, &owner)
+
+		var printers struct {
+			Printers []struct {
+				ID           string `json:"id"`
+				DefaultOwner string `json:"default_owner"`
+			} `json:"printers"`
+		}
+
+		call(t, h, http.MethodGet, "/printers", "", &printers)
+
+		if owner.DefaultOwner != "user:lab" || len(printers.Printers) != 2 || printers.Printers[1].DefaultOwner != "user:lab" ||
+			printers.Printers[0].DefaultOwner != "" {
+			t.Errorf("the printers read %+v", printers)
+		}
+
+		var people struct {
+			People []struct {
+				Subject string `json:"subject"`
+				Name    string `json:"name"`
+			} `json:"people"`
+		}
+
+		call(t, h, http.MethodGet, "/people", "", &people)
+
+		// The directory's person with their name, and the default owner the
+		// module only knows by subject.
+		if len(people.People) != 2 || people.People[0].Subject != "user:lab" || people.People[1].Name != "Ana Ng" {
+			t.Errorf("the people read %+v", people)
+		}
+
+		// A server that lists nobody still answers the people seen.
+		quiet := routes.New(store, fleet{}, directory{err: errors.New("the server lists nobody")},
+			func() follow.Settings { return follow.Settings{} }, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		call(t, quiet, http.MethodGet, "/people", "", &people)
+
+		if len(people.People) != 2 {
+			t.Errorf("without a directory the people read %+v", people)
+		}
+	})
+}
+
+func TestTheExportIsOneRowPerLine(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, _ := served(t, db, nil)
+
+		recorder := call(t, h, http.MethodGet, "/export", "", nil)
+
+		rows, err := csv.NewReader(recorder.Body).ReadAll()
+		if err != nil || len(rows) != 4 {
+			t.Fatalf("the export has %d rows, %v", len(rows), err)
+		}
+
+		if !strings.HasPrefix(recorder.Header().Get("Content-Type"), "text/csv") {
+			t.Errorf("the export is %s", recorder.Header().Get("Content-Type"))
+		}
+
+		// The failed print with unknown usage, then the two lines of the other.
+		if rows[1][0] != "b" || rows[1][9] != "" || rows[1][4] != "failed" {
+			t.Errorf("the row of the print with unknown usage reads %v", rows[1])
+		}
+
+		pla := rows[2]
+		if pla[0] != "a" || pla[2] != "Left" || pla[5] != "user:ana" || pla[10] != "PLA" || pla[13] != "100.00" ||
+			pla[14] != "25.0000" || pla[15] != "2.5000" || pla[16] != "EUR" {
+			t.Errorf("the PLA row reads %v", pla)
+		}
+
+		if petg := rows[3]; petg[10] != "PETG" || petg[14] != "" || petg[15] != "" {
+			t.Errorf("the unpriced row reads %v", petg)
+		}
+	})
+}
+
+func TestAnotherExtensionClaimsAPrint(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, store := served(t, db, nil)
+		ctx := context.Background()
+
+		var claimed struct {
+			Applied bool   `json:"applied"`
+			Pending bool   `json:"pending"`
+			JobID   string `json:"job_id"`
+		}
+
+		// The print that already ended, attributed to nobody, is reassigned at once.
+		call(t, h, http.MethodPut, "/claims", `{"subject":"user:bo","job_id":"b"}`, &claimed)
+
+		if !claimed.Applied || claimed.Pending || claimed.JobID != "b" {
+			t.Fatalf("the claim on a settled print answered %+v", claimed)
+		}
+
+		job, _ := store.Job(ctx, "b")
+		if job.Subject != "user:bo" || job.Attribution != charge.SourceExtension {
+			t.Errorf("the claimed print reads %s, %s", job.Subject, job.Attribution)
+		}
+
+		// A person the audit trail named is not overwritten.
+		call(t, h, http.MethodPut, "/claims", `{"subject":"user:bo","job_id":"a"}`, &claimed)
+
+		if claimed.Applied || claimed.Pending {
+			t.Errorf("the claim on an audited print answered %+v", claimed)
+		}
+
+		// The print on the bed, an unknown command and a printer: each waits.
+		for _, body := range []string{
+			`{"subject":"user:bo","job_id":"c"}`,
+			`{"subject":"user:cy","command_id":"cmd-9"}`,
+			`{"subject":"user:di","device_id":"p2"}`,
+		} {
+			call(t, h, http.MethodPut, "/claims", body, &claimed)
+
+			if claimed.Applied || !claimed.Pending {
+				t.Errorf("%s answered %+v", body, claimed)
+			}
+		}
+
+		at := day.Add(25 * time.Hour)
+
+		for _, c := range []struct{ job, command, device, want string }{
+			{"c", "", "p1", "user:bo"},
+			{"x", "cmd-9", "p1", "user:cy"},
+			{"y", "", "p2", "user:di"},
+			{"z", "", "p2", ""},
+		} {
+			got, err := store.TakeClaim(ctx, c.job, c.command, c.device, at.Add(-time.Hour), at)
+			if err != nil || got != c.want {
+				t.Errorf("the claim for %s is %q, %v; want %q", c.job, got, err, c.want)
+			}
+		}
+
+		refused(t, call(t, h, http.MethodPut, "/claims", `{"subject":"sink:queue","job_id":"b"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, call(t, h, http.MethodPut, "/claims", `{"subject":"user:bo"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, call(t, h, http.MethodPut, "/claims", `{"subject":"user:bo","job_id":"b","device_id":"p1"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+	})
+}
+
+func TestAPrintsFilamentIsNamedThroughTheRoute(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, store := served(t, db, nil)
+
+		if _, err := store.AddRule(context.Background(), pricing.Rule{Type: "PETG", Brand: "Polymaker", Name: "White", MicrosPerGram: 15_730}, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		job, _ := store.Job(context.Background(), "a")
+		petg := jsonNumber(job.Lines[1].ID)
+
+		var named struct {
+			CostMicros int64 `json:"cost_micros"`
+			Unpriced   bool  `json:"unpriced"`
+			Lines      []struct {
+				ID     int64  `json:"id"`
+				Brand  string `json:"brand"`
+				Name   string `json:"name"`
+				Priced bool   `json:"priced"`
+			} `json:"lines"`
+		}
+
+		rec := call(t, h, http.MethodPut, "/jobs/a/lines/"+petg+"/material", `{"brand":" Polymaker ","name":"White"}`, &named)
+		if rec.Code != http.StatusOK || named.Unpriced || named.Lines[1].Brand != "Polymaker" || !named.Lines[1].Priced ||
+			named.CostMicros != 2_500_000+pricing.Cost(9.5, 15_730) {
+			t.Fatalf("naming the filament answered %d, %+v", rec.Code, named)
+		}
+
+		refused(t, call(t, h, http.MethodPut, "/jobs/a/lines/9999/material", `{"brand":"x"}`, nil), http.StatusNotFound, "LINE_NOT_FOUND")
+		refused(t, call(t, h, http.MethodPut, "/jobs/a/lines/abc/material", `{"brand":"x"}`, nil), http.StatusNotFound, "LINE_NOT_FOUND")
+		refused(t, call(t, h, http.MethodPut, "/jobs/zzz/lines/"+petg+"/material", `{"brand":"x"}`, nil), http.StatusNotFound, "JOB_NOT_FOUND")
+		refused(t, call(t, h, http.MethodPut, "/jobs/c/lines/"+petg+"/material", `{"brand":"x"}`, nil), http.StatusConflict, "JOB_NOT_SETTLED")
+	})
+}
+
+func TestPrintsAreCountedUnderGroups(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, _ := served(t, db, nil)
+
+		type summary struct {
+			Rows []struct {
+				Key    string `json:"key"`
+				Prints int    `json:"prints"`
+			} `json:"rows"`
+		}
+
+		var by summary
+
+		// Nothing is under a group yet: both prints were entered without one.
+		call(t, h, http.MethodGet, "/summary?by=group", "", &by)
+
+		if len(by.Rows) != 1 || by.Rows[0].Key != "" || by.Rows[0].Prints != 2 {
+			t.Fatalf("before any group the summary reads %+v", by.Rows)
+		}
+
+		// The print reassigned to bo takes bo's group with it.
+		call(t, h, http.MethodPatch, "/jobs/b", `{"subject":"user:bo"}`, nil)
+
+		var detail struct {
+			Job struct {
+				GroupName string `json:"group_name"`
+			} `json:"job"`
+		}
+
+		call(t, h, http.MethodGet, "/jobs/b", "", &detail)
+
+		if detail.Job.GroupName != "Shop" {
+			t.Errorf("the reassigned print is under %q", detail.Job.GroupName)
+		}
+
+		// ana has no group, so a refresh stamps nothing of hers.
+		var refreshed struct {
+			Stamped int `json:"stamped"`
+		}
+
+		call(t, h, http.MethodPost, "/groups/refresh", "", &refreshed)
+
+		if refreshed.Stamped != 0 {
+			t.Errorf("the refresh stamped %d prints", refreshed.Stamped)
+		}
+
+		by = summary{}
+		call(t, h, http.MethodGet, "/summary?by=group", "", &by)
+
+		rows := map[string]int{}
+		for _, row := range by.Rows {
+			rows[row.Key] = row.Prints
+		}
+
+		if len(rows) != 2 || rows["Shop"] != 1 || rows[""] != 1 {
+			t.Errorf("the summary by group reads %+v", by.Rows)
+		}
+	})
+}
+
+// gate is the host's answer to what a person may do: admin operates this
+// kind of module, and nobody else does.
+type gate struct{}
+
+func (gate) Check(_ context.Context, p accessapi.CheckParams) (accessapi.Decision, error) {
+	if p.Action != "operate_resource" || p.ObjectType != "resource_kind" || p.ObjectID != "sink" {
+		return accessapi.Decision{}, errors.New("an unexpected question")
+	}
+
+	return accessapi.Decision{Allowed: p.Subject == "user:admin"}, nil
+}
+
+// as makes the call the host would make for one person.
+func as(t *testing.T, h http.Handler, who, target string, into any) *httptest.ResponseRecorder {
+	t.Helper()
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, target, nil)
+	request.Header.Set("Test-Principal", who)
+	h.ServeHTTP(recorder, request)
+
+	if into != nil {
+		if err := json.Unmarshal(recorder.Body.Bytes(), into); err != nil {
+			t.Fatalf("GET %s as %s answered %d and not JSON: %v", target, who, recorder.Code, err)
+		}
+	}
+
+	return recorder
+}
+
+func TestAPersonSeesTheirOwnPrintsAndAnAdministratorSeesAll(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		_, store := served(t, db, nil)
+		h := routes.New(store, fleet{{ID: "p1", Name: "Left"}}, nil,
+			func() follow.Settings { return follow.Settings{Currency: "EUR"} }, nil, gate{},
+			slog.New(slog.NewTextHandler(io.Discard, nil)))
+		h.PrincipalFrom(func(r *http.Request) string { return r.Header.Get("Test-Principal") })
+
+		if err := store.SetPrinterDefault(context.Background(), "p1", "user:lab", "user:admin"); err != nil {
+			t.Fatal(err)
+		}
+
+		type listing struct {
+			Total int `json:"total"`
+			Jobs  []struct {
+				JobID string `json:"job_id"`
+			} `json:"jobs"`
+		}
+
+		var all, hers, his listing
+
+		as(t, h, "user:admin", "/jobs", &all)
+		as(t, h, "user:ana", "/jobs", &hers)
+		// A person cannot widen their view by asking for somebody else.
+		as(t, h, "user:bo", "/jobs?subject=user:ana", &his)
+
+		if all.Total != 2 || hers.Total != 1 || hers.Jobs[0].JobID != "a" || his.Total != 0 {
+			t.Fatalf("admin sees %d, ana %d, bo %d", all.Total, hers.Total, his.Total)
+		}
+
+		var summary struct {
+			Rows []struct {
+				Key string `json:"key"`
+			} `json:"rows"`
+		}
+
+		as(t, h, "user:ana", "/summary", &summary)
+
+		if len(summary.Rows) != 1 || summary.Rows[0].Key != "user:ana" {
+			t.Errorf("ana's summary reads %+v", summary.Rows)
+		}
+
+		if rec := as(t, h, "user:ana", "/jobs/a", nil); rec.Code != http.StatusOK {
+			t.Errorf("ana reading her own print answered %d", rec.Code)
+		}
+
+		refused(t, as(t, h, "user:bo", "/jobs/a", nil), http.StatusNotFound, "JOB_NOT_FOUND")
+
+		var status struct {
+			SeesAll    bool `json:"sees_all"`
+			Unassigned int  `json:"unassigned_prints"`
+		}
+
+		as(t, h, "user:ana", "/status", &status)
+
+		if status.SeesAll || status.Unassigned != 0 {
+			t.Errorf("ana's status reads %+v", status)
+		}
+
+		as(t, h, "user:admin", "/status", &status)
+
+		if !status.SeesAll || status.Unassigned != 1 {
+			t.Errorf("the administrator's status reads %+v", status)
+		}
+
+		var people struct {
+			People []struct {
+				Subject string `json:"subject"`
+			} `json:"people"`
+		}
+
+		as(t, h, "user:ana", "/people", &people)
+
+		if len(people.People) != 1 || people.People[0].Subject != "user:ana" {
+			t.Errorf("ana is told of %+v", people.People)
+		}
+
+		var printers struct {
+			Printers []struct {
+				DefaultOwner string `json:"default_owner"`
+			} `json:"printers"`
+		}
+
+		as(t, h, "user:ana", "/printers", &printers)
+
+		if len(printers.Printers) != 1 || printers.Printers[0].DefaultOwner != "" {
+			t.Errorf("ana is told the printers' owners: %+v", printers.Printers)
+		}
+
+		rows, err := csv.NewReader(as(t, h, "user:ana", "/export", nil).Body).ReadAll()
+		if err != nil || len(rows) != 3 {
+			t.Errorf("ana's export has %d rows, %v; want the heading and her two lines", len(rows), err)
+		}
+	})
+}

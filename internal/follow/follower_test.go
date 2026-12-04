@@ -1,0 +1,497 @@
+package follow_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/prusa3d/prusa-connect/sdk/busapi"
+	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
+	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
+	"github.com/prusa3d/prusa-connect/sdk/event"
+	"github.com/prusa3d/prusa-connect/sdk/storageapi"
+
+	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
+	"github.com/hanzov69/pcl-usage-accounting/internal/dbtest"
+	"github.com/hanzov69/pcl-usage-accounting/internal/follow"
+	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
+	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
+	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
+)
+
+var begun = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+// fleet is the host's device door, holding the printers a test gives it.
+type fleet struct{ devices map[string]deviceapi.Device }
+
+func (f *fleet) List(_ context.Context, p deviceapi.ListParams) (deviceapi.Page, error) {
+	page := deviceapi.Page{Total: len(f.devices)}
+
+	if p.Offset == 0 {
+		for _, d := range f.devices {
+			page.Items = append(page.Items, clone(d))
+		}
+	}
+
+	return page, nil
+}
+
+func (f *fleet) Get(_ context.Context, p deviceapi.GetParams) (deviceapi.Device, error) {
+	d, ok := f.devices[p.ID]
+	if !ok {
+		return deviceapi.Device{}, deviceapi.ErrNoDevice
+	}
+
+	return clone(d), nil
+}
+
+func clone(d deviceapi.Device) deviceapi.Device {
+	state := make(map[string]json.RawMessage, len(d.State))
+	for k, v := range d.State {
+		state[k] = v
+	}
+
+	d.State = state
+
+	return d
+}
+
+// sliced is the host's storage, holding one file a slicer wrote for two
+// tools, of which the second is not used.
+type sliced struct{}
+
+func (sliced) Stat(_ context.Context, p storageapi.StatParams) (storageapi.FileInfo, error) {
+	if p.Storage != "local" || p.Path != ".pcl-incoming/1/part.bgcode" {
+		return storageapi.FileInfo{}, storageapi.ErrNoFile
+	}
+
+	unused := false
+
+	return storageapi.FileInfo{Name: "part.bgcode", Print: &storageapi.PrintInfo{Filaments: []storageapi.PrintFilament{
+		{Index: 0, Material: "PETG", FilamentMM: 1000, FilamentG: 3.1},
+		{Index: 1, Material: "PLA", Used: &unused, FilamentMM: 50, FilamentG: 0.1},
+	}}}, nil
+}
+
+func raw(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+
+	return b
+}
+
+// tool writes one member of a tool into a state tree.
+func tool(state map[string]json.RawMessage, id, member string, value any) {
+	state[connectorapi.ToolPath(connectorapi.ToolID(id), member)] = raw(value)
+}
+
+func envelope(kind, device string, data any) json.RawMessage {
+	return raw(event.Envelope{Type: kind, Subject: "device:" + device, Data: raw(data)})
+}
+
+func sample(device, id, member string, value any) json.RawMessage {
+	return envelope(event.TypeDeviceTelemetrySampled, device, map[string]any{
+		"path": connectorapi.ToolPath(connectorapi.ToolID(id), member), "value": value,
+	})
+}
+
+// run feeds the windows to a follower on a fresh ledger and answers the
+// ledger and what the follower told other modules.
+func run(t *testing.T, db *sql.DB, devices *fleet, policy charge.Policy, prepare func(*ledger.Store),
+	windows ...busapi.Window,
+) (*ledger.Store, []follow.Recorded) {
+	t.Helper()
+
+	store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+	if prepare != nil {
+		prepare(store)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var told []follow.Recorded
+
+	subscribe := func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+		defer cancel()
+
+		for _, w := range windows {
+			if err := onWindow(w); err != nil {
+				t.Errorf("a window was refused: %v", err)
+
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	follow.New(devices, subscribe, store,
+		func() follow.Settings { return follow.Settings{Currency: "USD", Policy: policy} },
+		// Only ana is in a group.
+		func(_ context.Context, subject string) groups.Group {
+			if subject == "user:ana" {
+				return groups.Group{ID: 4, Name: "Lab"}
+			}
+
+			return groups.Group{}
+		},
+		sliced{},
+		func(_ context.Context, r follow.Recorded) { told = append(told, r) },
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	).Run(ctx)
+
+	return store, told
+}
+
+func printer(id string, tools func(state map[string]json.RawMessage)) deviceapi.Device {
+	state := map[string]json.RawMessage{}
+	tools(state)
+
+	return deviceapi.Device{ID: id, Name: "Printer " + id, Connected: true, State: state}
+}
+
+func TestAPrintIsMeteredPricedAndAttributed(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		devices := &fleet{devices: map[string]deviceapi.Device{
+			"p1": printer("p1", func(s map[string]json.RawMessage) {
+				tool(s, "0", connectorapi.MaterialAbbreviation, "PLA")
+				tool(s, "0", connectorapi.OdometerE, 1000.0)
+				tool(s, "0", connectorapi.OdometerID, 4)
+				tool(s, "1", connectorapi.MaterialAbbreviation, "PETG")
+				tool(s, "1", connectorapi.OdometerE, 50.0)
+				tool(s, "1", connectorapi.OdometerID, 4)
+			}),
+		}}
+
+		store, told := run(t, db, devices, charge.PolicyChargeUser,
+			func(s *ledger.Store) {
+				if _, err := s.AddRule(context.Background(), pricing.Rule{Type: "PLA", MicrosPerGram: 25_000}, ""); err != nil {
+					t.Fatal(err)
+				}
+			},
+			busapi.Window{Cursor: "c1", Events: []json.RawMessage{
+				envelope(event.TypeDeviceCommandAuthorized, "p1",
+					event.CommandAuthorized{CommandID: "cmd-1", Verb: "core.command.start_print", AuthType: "user", AuthID: "ana"}),
+				envelope(event.TypeDeviceJobStarted, "p1",
+					event.JobStarted{JobID: "job-1", DeviceJobID: "17", DisplayName: "bracket.bgcode", CommandID: "cmd-1", Started: begun}),
+			}},
+			busapi.Window{Cursor: "c2", Telemetry: []json.RawMessage{
+				sample("p1", "0", connectorapi.OdometerE, 3000.0),
+				sample("p1", "1", connectorapi.OdometerE, 250.0),
+			}},
+			busapi.Window{Cursor: "c3",
+				Telemetry: []json.RawMessage{sample("p1", "0", connectorapi.OdometerE, 4350.0)},
+				Events: []json.RawMessage{envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+					JobID: "job-1", DeviceJobID: "17", DisplayName: "bracket.bgcode", Started: begun, Ended: begun.Add(2 * time.Hour),
+					Outcome: event.JobFinished, Progress: 100, TimePrintingS: 7100, TimePrintingKnown: true,
+				})},
+			},
+		)
+
+		ctx := context.Background()
+
+		job, err := store.Job(ctx, "job-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if job.GroupID != 4 || job.GroupName != "Lab" {
+			t.Errorf("the print is under group %d %q, want ana's", job.GroupID, job.GroupName)
+		}
+
+		if job.Subject != "user:ana" || job.Attribution != charge.SourceAudit || job.ChargeTo != charge.TargetUser ||
+			job.Review != charge.ReviewNone || job.DeviceName != "Printer p1" || job.Ended == nil {
+			t.Fatalf("the print reads %+v", job)
+		}
+
+		if len(job.Lines) != 2 {
+			t.Fatalf("the print has %d lines: %+v", len(job.Lines), job.Lines)
+		}
+
+		pla, petg := job.Lines[0], job.Lines[1]
+		if pla.Tool != "0" || pla.MM != 3350 || pla.Source != usage.SourceOdometer || !pla.Priced ||
+			pla.CostMicros != pricing.Cost(usage.Grams(3350, "PLA"), 25_000) || pla.Currency != "USD" {
+			t.Errorf("the PLA line reads %+v", pla)
+		}
+
+		if petg.Tool != "1" || petg.MM != 200 || petg.Material != "PETG" || petg.Priced {
+			t.Errorf("the PETG line reads %+v", petg)
+		}
+
+		if len(told) != 1 || told[0].JobID != "job-1" || told[0].Subject != "user:ana" || !told[0].Unpriced ||
+			told[0].CostMicros != pla.CostMicros || math.Abs(told[0].Grams-pla.Grams-petg.Grams) > 1e-9 {
+			t.Errorf("other modules were told %+v", told)
+		}
+
+		if cursor, _ := store.Value(ctx, "stream.cursor"); cursor != "c3" {
+			t.Errorf("the stream resumes from %q, want c3", cursor)
+		}
+
+		if people, _ := store.People(ctx); len(people) != 1 || people[0].Subject != "user:ana" {
+			t.Errorf("the people seen are %+v", people)
+		}
+
+		if meters, _ := store.Meters(ctx, "p1"); len(meters) != 0 {
+			t.Errorf("the meters were kept: %+v", meters)
+		}
+	})
+}
+
+func TestAPrintStartedAtThePrinterGoesToItsDefaultOwnerOrNobody(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		bare := func(map[string]json.RawMessage) {}
+		devices := &fleet{devices: map[string]deviceapi.Device{"p1": printer("p1", bare), "p2": printer("p2", bare)}}
+
+		settle := func(device, job string) json.RawMessage {
+			return envelope(event.TypeDeviceJobSettled, device, event.JobSettled{
+				JobID: job, Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+			})
+		}
+
+		store, _ := run(t, db, devices, charge.PolicyChargeUser,
+			func(s *ledger.Store) {
+				if err := s.SetPrinterDefault(context.Background(), "p1", "user:lab", "user:admin"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			busapi.Window{Events: []json.RawMessage{
+				envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", Started: begun}),
+				envelope(event.TypeDeviceJobStarted, "p2", event.JobStarted{JobID: "j2", Started: begun}),
+				settle("p1", "j1"), settle("p2", "j2"),
+			}},
+		)
+
+		first, _ := store.Job(context.Background(), "j1")
+		if first.Subject != "user:lab" || first.Attribution != charge.SourcePrinterDefault {
+			t.Errorf("the print on the printer with a default owner reads %+v", first)
+		}
+
+		second, _ := store.Job(context.Background(), "j2")
+		if second.Subject != "" || second.Attribution != charge.SourceNone || len(second.Lines) != 0 {
+			t.Errorf("the print on the printer without one reads %+v", second)
+		}
+	})
+}
+
+func TestAPrinterThatReportsOnlyATotalIsChargedToTheLoadedTool(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		devices := &fleet{devices: map[string]deviceapi.Device{
+			"u1": printer("u1", func(s map[string]json.RawMessage) {
+				tool(s, "2", connectorapi.MaterialAbbreviation, "ASA")
+				tool(s, "2", connectorapi.MaterialType, "ASA")
+			}),
+		}}
+
+		store, _ := run(t, db, devices, charge.PolicyReview, nil,
+			busapi.Window{Events: []json.RawMessage{
+				envelope(event.TypeDeviceJobStarted, "u1", event.JobStarted{JobID: "j1", Started: begun}),
+				envelope(event.TypeDeviceJobSettled, "u1", event.JobSettled{
+					JobID: "j1", Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobCancelled, Progress: 40,
+					FilamentUsedMM: 800, FilamentUsedKnown: true,
+				}),
+			}},
+		)
+
+		job, err := store.Job(context.Background(), "j1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(job.Lines) != 1 || job.Lines[0].Tool != "2" || job.Lines[0].Material != "ASA" ||
+			job.Lines[0].MM != 800 || job.Lines[0].Source != usage.SourceJobTotal {
+			t.Errorf("the lines read %+v", job.Lines)
+		}
+
+		if job.Review != charge.ReviewPending || job.ChargeTo != charge.TargetUser {
+			t.Errorf("a cancelled print under the review policy reads %s, %s", job.ChargeTo, job.Review)
+		}
+	})
+}
+
+func TestARestartInTheMiddleOfAPrintKeepsWhatWasCounted(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		reading := func(e float64) *fleet {
+			return &fleet{devices: map[string]deviceapi.Device{
+				"p1": printer("p1", func(s map[string]json.RawMessage) {
+					tool(s, "0", connectorapi.MaterialAbbreviation, "PLA")
+					tool(s, "0", connectorapi.OdometerE, e)
+					tool(s, "0", connectorapi.OdometerID, 1)
+				}),
+			}}
+		}
+
+		run(t, db, reading(100), charge.PolicyOverhead, nil,
+			busapi.Window{Cursor: "c1", Events: []json.RawMessage{
+				envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", Started: begun}),
+			}},
+			busapi.Window{Cursor: "c2", Telemetry: []json.RawMessage{sample("p1", "0", connectorapi.OdometerE, 400.0)}},
+		)
+
+		// The process stopped. The printer fed another 500 mm before it came
+		// back, which the listing of the printers shows.
+		store, _ := run(t, db, reading(900), charge.PolicyOverhead, nil,
+			busapi.Window{Cursor: "c3", Events: []json.RawMessage{
+				envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+					JobID: "j1", Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFailed, Progress: 60,
+				}),
+			}},
+		)
+
+		job, err := store.Job(context.Background(), "j1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(job.Lines) != 1 || job.Lines[0].MM != 800 {
+			t.Errorf("the lines read %+v, want the 800 mm fed since the print began", job.Lines)
+		}
+
+		if job.ChargeTo != charge.TargetOverhead {
+			t.Errorf("a failed print under the overhead policy is charged to %s", job.ChargeTo)
+		}
+	})
+}
+
+func TestAPrintAQueueStartedGoesToThePersonItClaimedFor(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		bare := func(map[string]json.RawMessage) {}
+		devices := &fleet{devices: map[string]deviceapi.Device{"p1": printer("p1", bare), "p2": printer("p2", bare)}}
+
+		// The ledger's clock in these tests reads a day after begun, which is
+		// when the claim below is made. The prints start an hour after that.
+		start := begun.Add(25 * time.Hour)
+
+		print := func(device, job, command string) []json.RawMessage {
+			return []json.RawMessage{
+				envelope(event.TypeDeviceCommandAuthorized, device,
+					event.CommandAuthorized{CommandID: command, AuthType: "sink", AuthID: "simple-queue"}),
+				envelope(event.TypeDeviceJobStarted, device, event.JobStarted{JobID: job, CommandID: command, Started: start}),
+				envelope(event.TypeDeviceJobSettled, device, event.JobSettled{
+					JobID: job, Started: start, Ended: start.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+				}),
+			}
+		}
+
+		store, _ := run(t, db, devices, charge.PolicyChargeUser,
+			func(s *ledger.Store) {
+				// The queue said whose the next print on p1 is. It said nothing about p2.
+				if err := s.PutClaim(context.Background(), ledger.ClaimDevice, "p1", "user:ana", "sink:simple-queue"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			busapi.Window{Events: append(print("p1", "j1", "c1"), print("p2", "j2", "c2")...)},
+		)
+
+		claimed, _ := store.Job(context.Background(), "j1")
+		if claimed.Subject != "user:ana" || claimed.Attribution != charge.SourceExtension {
+			t.Errorf("the claimed print reads %s, %s", claimed.Subject, claimed.Attribution)
+		}
+
+		// Without a claim the report still says which extension started it.
+		unclaimed, _ := store.Job(context.Background(), "j2")
+		if unclaimed.Subject != "sink:simple-queue" || unclaimed.Attribution != charge.SourceAudit {
+			t.Errorf("the unclaimed print reads %s, %s", unclaimed.Subject, unclaimed.Attribution)
+		}
+	})
+}
+
+func TestAPrintOnTheBedAlreadyNamesItsOwner(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		bare := func(map[string]json.RawMessage) {}
+		devices := &fleet{devices: map[string]deviceapi.Device{
+			"p1": printer("p1", bare), "p2": printer("p2", bare), "p3": printer("p3", bare),
+		}}
+
+		store, _ := run(t, db, devices, charge.PolicyChargeUser,
+			func(s *ledger.Store) {
+				if err := s.SetPrinterDefault(context.Background(), "p3", "user:lab", "user:admin"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			busapi.Window{Events: []json.RawMessage{
+				// The authorization before the start, as the host publishes them.
+				envelope(event.TypeDeviceCommandAuthorized, "p1",
+					event.CommandAuthorized{CommandID: "c1", AuthType: "user", AuthID: "ana"}),
+				envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", CommandID: "c1", Started: begun}),
+				// And after it, as a reader that lost its place may see them.
+				envelope(event.TypeDeviceJobStarted, "p2", event.JobStarted{JobID: "j2", CommandID: "c2", Started: begun}),
+				envelope(event.TypeDeviceCommandAuthorized, "p2",
+					event.CommandAuthorized{CommandID: "c2", AuthType: "user", AuthID: "bo"}),
+				// Started at the printer's own screen.
+				envelope(event.TypeDeviceJobStarted, "p3", event.JobStarted{JobID: "j3", Started: begun}),
+			}},
+		)
+
+		for job, want := range map[string]struct {
+			subject string
+			source  charge.Source
+		}{
+			"j1": {"user:ana", charge.SourceAudit},
+			"j2": {"user:bo", charge.SourceAudit},
+			"j3": {"user:lab", charge.SourcePrinterDefault},
+		} {
+			got, err := store.Job(context.Background(), job)
+			if err != nil || got.Ended != nil || got.Subject != want.subject || got.Attribution != want.source {
+				t.Errorf("%s on the bed reads %q, %s, %v; want %q, %s", job, got.Subject, got.Attribution, err, want.subject, want.source)
+			}
+		}
+	})
+}
+
+func TestAPrintNoPrinterMeasuredIsEnteredFromTheSlicersFigures(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		bare := func(map[string]json.RawMessage) {}
+		devices := &fleet{devices: map[string]deviceapi.Device{"u1": printer("u1", bare), "u2": printer("u2", bare)}}
+
+		sent := func(device, source string) json.RawMessage {
+			return envelope(event.TypeDeviceTransferStarted, device, event.TransferStarted{
+				TransferID: "t-" + device, Storage: "local", Source: source, Destination: "usb/part.bgcode",
+			})
+		}
+
+		ran := func(device, job, outcome string, progress float64) []json.RawMessage {
+			return []json.RawMessage{
+				envelope(event.TypeDeviceJobStarted, device, event.JobStarted{JobID: job, Path: "/usb/part.bgcode", Started: begun}),
+				envelope(event.TypeDeviceJobSettled, device, event.JobSettled{
+					JobID: job, Path: "/usb/part.bgcode", Started: begun, Ended: begun.Add(time.Hour),
+					Outcome: outcome, Progress: progress,
+				}),
+			}
+		}
+
+		events := []json.RawMessage{
+			sent("u1", ".pcl-incoming/1/part.bgcode"),
+			// A file the storage no longer holds leaves its print unmeasured.
+			sent("u2", ".pcl-incoming/2/gone.bgcode"),
+		}
+		events = append(events, ran("u1", "j1", event.JobFinished, 100)...)
+		events = append(events, ran("u1", "j2", event.JobCancelled, 40)...)
+		events = append(events, ran("u2", "j3", event.JobFinished, 100)...)
+
+		store, _ := run(t, db, devices, charge.PolicyChargeUser, nil, busapi.Window{Events: events})
+
+		whole, _ := store.Job(context.Background(), "j1")
+		if len(whole.Lines) != 1 || whole.Lines[0].Tool != "0" || whole.Lines[0].Material != "PETG" ||
+			whole.Lines[0].MM != 1000 || whole.Lines[0].Grams != 3.1 || whole.Lines[0].Source != usage.SourceEstimate {
+			t.Errorf("the finished print reads %+v", whole.Lines)
+		}
+
+		// The same file printed again and cancelled at 40 percent.
+		part, _ := store.Job(context.Background(), "j2")
+		if len(part.Lines) != 1 || math.Abs(part.Lines[0].MM-400) > 1e-9 || math.Abs(part.Lines[0].Grams-1.24) > 1e-9 {
+			t.Errorf("the cancelled print reads %+v", part.Lines)
+		}
+
+		if none, _ := store.Job(context.Background(), "j3"); len(none.Lines) != 0 {
+			t.Errorf("the print of a file nobody could read reads %+v", none.Lines)
+		}
+	})
+}

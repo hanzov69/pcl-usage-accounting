@@ -1,0 +1,830 @@
+// Package follow reads the host's event stream and writes the ledger from it:
+// a print that began, the filament each tool fed while it ran, who authorized
+// it, and how it ended.
+package follow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/prusa3d/prusa-connect/sdk/busapi"
+	"github.com/prusa3d/prusa-connect/sdk/connectorapi"
+	"github.com/prusa3d/prusa-connect/sdk/deviceapi"
+	"github.com/prusa3d/prusa-connect/sdk/event"
+	"github.com/prusa3d/prusa-connect/sdk/storageapi"
+
+	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
+	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
+	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
+	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
+)
+
+// cursorKey is where the store keeps the place the stream resumes from.
+const cursorKey = "stream.cursor"
+
+// userKind is the principal type of a person, as in user:<id>.
+const userKind = "user"
+
+// The wait before the follower subscribes again after the stream failed. It
+// doubles after each failure up to the ceiling.
+const (
+	firstRetry = time.Second
+	lastRetry  = 30 * time.Second
+)
+
+// Devices is the part of the host's device door the follower reads.
+type Devices interface {
+	List(ctx context.Context, params deviceapi.ListParams) (deviceapi.Page, error)
+	Get(ctx context.Context, params deviceapi.GetParams) (deviceapi.Device, error)
+}
+
+// Files describes a file one of the host's storages holds, as
+// storageapi.Client does. A file a slicer wrote comes with its figures.
+type Files interface {
+	Stat(ctx context.Context, params storageapi.StatParams) (storageapi.FileInfo, error)
+}
+
+// Subscribe opens the host's event stream, as busapi.Subscribe does on the
+// session.
+type Subscribe func(ctx context.Context, params busapi.SubscribeParams, onWindow func(busapi.Window) error) error
+
+// Settings is what the operator configured that a settlement reads.
+type Settings struct {
+	// Currency is the code every price of the book is in.
+	Currency string
+	// Policy is what happens to a print that did not finish.
+	Policy charge.Policy
+}
+
+// Recorded is what the follower tells other modules when a print is entered
+// in the ledger.
+type Recorded struct {
+	JobID      string  `json:"job_id"`
+	DeviceID   string  `json:"device_id"`
+	Subject    string  `json:"subject"`
+	ChargeTo   string  `json:"charge_to"`
+	Outcome    string  `json:"outcome"`
+	Grams      float64 `json:"grams"`
+	CostMicros int64   `json:"cost_micros"`
+	Currency   string  `json:"currency"`
+	// Unpriced says some of what the print consumed has no price yet, so
+	// CostMicros leaves it out.
+	Unpriced bool `json:"unpriced"`
+}
+
+// Follower keeps every printer's state tree current from the event stream
+// and writes the ledger from what it reads.
+type Follower struct {
+	devices   Devices
+	subscribe Subscribe
+	store     *ledger.Store
+	settings  func() Settings
+	groups    groups.Lookup
+	files     Files
+	notify    func(context.Context, Recorded)
+	log       *slog.Logger
+
+	mu       sync.Mutex
+	printers map[string]deviceapi.Device
+	// meters is each printing machine's meters by tool, read from the store
+	// the first time the machine is touched.
+	meters map[string]map[string]*ledger.Meter
+}
+
+// New returns a follower that has read nothing yet. groupOf answers the
+// group of the person a print is entered for, files reads the slicer's
+// figures of a file the host sends to a printer, and notify is called after
+// a print is entered in the ledger. Each of the three may be nil.
+func New(devices Devices, subscribe Subscribe, store *ledger.Store, settings func() Settings,
+	groupOf groups.Lookup, files Files, notify func(context.Context, Recorded), log *slog.Logger,
+) *Follower {
+	if notify == nil {
+		notify = func(context.Context, Recorded) {}
+	}
+
+	if groupOf == nil {
+		groupOf = groups.None
+	}
+
+	return &Follower{
+		devices: devices, subscribe: subscribe, store: store, settings: settings, groups: groupOf, files: files,
+		notify:   notify,
+		log:      log,
+		printers: map[string]deviceapi.Device{},
+		meters:   map[string]map[string]*ledger.Meter{},
+	}
+}
+
+// Printer is a printer as the follower last read it.
+type Printer struct {
+	ID, Name, Model string
+	Connected       bool
+}
+
+// Printers answers every printer the follower holds, by name.
+func (f *Follower) Printers() []Printer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	out := make([]Printer, 0, len(f.printers))
+	for _, d := range f.printers {
+		out = append(out, Printer{ID: d.ID, Name: d.Name, Model: d.Model, Connected: d.Connected})
+	}
+
+	slices.SortFunc(out, func(a, b Printer) int {
+		if a.Name != b.Name {
+			if a.Name < b.Name {
+				return -1
+			}
+
+			return 1
+		}
+
+		if a.ID < b.ID {
+			return -1
+		}
+
+		return 1
+	})
+
+	return out
+}
+
+// Run lists the printers, then applies the event stream until ctx ends. A
+// listing that cannot be read or a stream that fails is retried after a
+// wait, so the follower ends only with ctx.
+//
+// The host sends no snapshot when a subscription opens and never replays
+// telemetry, so the first window of each subscription lists the printers
+// again. The job and audit frames are replayed from the stored cursor, which
+// is what lets a print that ended while this process was down still be
+// entered.
+func (f *Follower) Run(ctx context.Context) {
+	params := busapi.SubscribeParams{Types: []string{
+		event.TypeDeviceTelemetrySampled, event.TypeDevicePresenceChanged, event.TypeDeviceRecordChanged,
+		event.TypeDeviceJobStarted, event.TypeDeviceJobSettled, event.TypeDeviceCommandAuthorized,
+		event.TypeDeviceTransferStarted,
+	}}
+
+	for wait := firstRetry; ; {
+		read := false
+
+		cursor, err := f.store.Value(ctx, cursorKey)
+		if err == nil {
+			err = f.reload(ctx)
+		}
+
+		if err == nil {
+			params.Resume = cursor
+			err = f.subscribe(ctx, params, func(w busapi.Window) error {
+				w.Resync = w.Resync || !read
+				read = true
+
+				return f.window(ctx, w)
+			})
+		}
+
+		if read {
+			wait = firstRetry
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		default:
+			f.log.WarnContext(ctx, "the printers could not be followed, trying again", "error", err, "wait", wait)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+
+		wait = min(wait+wait, lastRetry)
+	}
+}
+
+// reload reads every printer again and brings the meters up to what each
+// reports now.
+func (f *Follower) reload(ctx context.Context) error {
+	listed := map[string]deviceapi.Device{}
+
+	for offset := 0; ; {
+		page, err := f.devices.List(ctx, deviceapi.ListParams{Limit: deviceapi.MaxPageLimit, Offset: offset})
+		if err != nil {
+			return fmt.Errorf("list the printers: %w", err)
+		}
+
+		for _, d := range page.Items {
+			listed[d.ID] = d
+		}
+
+		offset += len(page.Items)
+		if len(page.Items) == 0 || offset >= page.Total {
+			break
+		}
+	}
+
+	f.mu.Lock()
+	f.printers = listed
+	f.mu.Unlock()
+
+	for _, id := range slices.Sorted(maps.Keys(listed)) {
+		if err := f.meter(ctx, id); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// window applies one window of the stream: the telemetry first, so the
+// meters hold what each tool fed up to this window, and then the events in
+// the order they were published.
+func (f *Follower) window(ctx context.Context, w busapi.Window) error {
+	if w.Resync {
+		if err := f.reload(ctx); err != nil {
+			return err
+		}
+	}
+
+	for _, id := range f.samples(w.Telemetry) {
+		if err := f.meter(ctx, id); err != nil {
+			return err
+		}
+	}
+
+	for _, raw := range w.Events {
+		if err := f.event(ctx, raw); err != nil {
+			return err
+		}
+	}
+
+	if w.Cursor != "" {
+		if err := f.store.SetValue(ctx, cursorKey, w.Cursor); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// samples writes the telemetry of one window into the printers' trees, and
+// answers the printers whose odometers moved.
+func (f *Follower) samples(telemetry []json.RawMessage) []string {
+	moved := map[string]bool{}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for _, raw := range telemetry {
+		var (
+			envelope event.Envelope
+			reading  struct {
+				Path  string          `json:"path"`
+				Value json.RawMessage `json:"value"`
+			}
+		)
+
+		if json.Unmarshal(raw, &envelope) != nil || json.Unmarshal(envelope.Data, &reading) != nil || reading.Path == "" {
+			continue
+		}
+
+		id, ok := deviceOf(envelope)
+		d, held := f.printers[id]
+
+		if !ok || !held {
+			continue
+		}
+
+		if d.State == nil {
+			d.State = map[string]json.RawMessage{}
+		}
+
+		if len(reading.Value) == 0 || string(reading.Value) == "null" {
+			delete(d.State, reading.Path)
+		} else {
+			d.State[reading.Path] = reading.Value
+		}
+
+		f.printers[id] = d
+
+		if _, member, tool := connectorapi.SplitToolPath(reading.Path); tool &&
+			(member == connectorapi.OdometerE || member == connectorapi.OdometerID) {
+			moved[id] = true
+		}
+	}
+
+	return slices.Sorted(maps.Keys(moved))
+}
+
+// event applies one durable event.
+func (f *Follower) event(ctx context.Context, raw json.RawMessage) error {
+	var envelope event.Envelope
+	if json.Unmarshal(raw, &envelope) != nil {
+		return nil
+	}
+
+	switch envelope.Type {
+	case event.TypeDeviceCommandAuthorized:
+		var data event.CommandAuthorized
+		if json.Unmarshal(envelope.Data, &data) != nil || data.CommandID == "" || data.AuthID == "" {
+			return nil
+		}
+
+		return f.authorized(ctx, data)
+	case event.TypeDeviceTransferStarted:
+		var data event.TransferStarted
+
+		id, ok := deviceOf(envelope)
+		if !ok || json.Unmarshal(envelope.Data, &data) != nil {
+			return nil
+		}
+
+		f.estimate(ctx, id, data)
+
+		return nil
+	case event.TypeDeviceJobStarted:
+		var data event.JobStarted
+
+		id, ok := deviceOf(envelope)
+		if !ok || json.Unmarshal(envelope.Data, &data) != nil || data.JobID == "" {
+			return nil
+		}
+
+		return f.started(ctx, id, data)
+	case event.TypeDeviceJobSettled:
+		var data event.JobSettled
+
+		id, ok := deviceOf(envelope)
+		if !ok || json.Unmarshal(envelope.Data, &data) != nil || data.JobID == "" {
+			return nil
+		}
+
+		return f.settled(ctx, id, data)
+	}
+
+	// Presence or the record changed: read the printer again, which covers
+	// its name and the tree it reports after a reconnect.
+	id, ok := deviceOf(envelope)
+	if !ok {
+		return nil
+	}
+
+	if _, err := f.refresh(ctx, id); err != nil {
+		return err
+	}
+
+	return f.meter(ctx, id)
+}
+
+// estimate keeps the slicer's figures of a file the host is sending to a
+// printer. The file is often a temporary upload that is gone when the print
+// ends, so this is the moment to read it. Nothing here stops the stream: a
+// file that cannot be read, or one no slicer wrote, leaves its print to be
+// entered from what the printer measures.
+func (f *Follower) estimate(ctx context.Context, deviceID string, data event.TransferStarted) {
+	if f.files == nil || data.Storage == "" || data.Source == "" || data.Destination == "" {
+		return
+	}
+
+	info, err := f.files.Stat(ctx, storageapi.StatParams{Storage: data.Storage, Path: data.Source})
+	if err != nil {
+		f.log.DebugContext(ctx, "the file sent to a printer could not be read", "path", data.Source, "error", err)
+
+		return
+	}
+
+	if info.Print == nil {
+		return
+	}
+
+	var estimates []ledger.FileEstimate
+
+	for _, filament := range info.Print.Filaments {
+		if (filament.Used != nil && !*filament.Used) || (filament.FilamentMM <= 0 && filament.FilamentG <= 0) {
+			continue
+		}
+
+		estimates = append(estimates, ledger.FileEstimate{
+			Index: filament.Index, Material: filament.Material, MM: filament.FilamentMM, Grams: filament.FilamentG,
+		})
+	}
+
+	if err = f.store.PutEstimates(ctx, deviceID, data.Destination, estimates); err != nil {
+		f.log.WarnContext(ctx, "the slicer's figures were not kept", "path", data.Destination, "error", err)
+	}
+}
+
+// authorized records who a command was authorized for.
+func (f *Follower) authorized(ctx context.Context, data event.CommandAuthorized) error {
+	subject := data.AuthID
+	if data.AuthType != "" {
+		subject = data.AuthType + ":" + data.AuthID
+	}
+
+	if err := f.store.Authorized(ctx, data.CommandID, subject); err != nil {
+		return err
+	}
+
+	// The print this command started may already be on the bed: the two
+	// frames arrive in either order.
+	if err := f.store.SetOpenOwnerByCommand(ctx, data.CommandID, subject); err != nil {
+		return err
+	}
+
+	if data.AuthType == userKind {
+		return f.store.SeePerson(ctx, subject, "")
+	}
+
+	return nil
+}
+
+// started opens a print and starts a meter on each tool at the reading it
+// shows now.
+func (f *Follower) started(ctx context.Context, deviceID string, data event.JobStarted) error {
+	d, _ := f.printer(ctx, deviceID)
+
+	if err := f.store.OpenJob(ctx, ledger.Start{
+		JobID: data.JobID, DeviceID: deviceID, DeviceName: d.Name, DeviceJobID: data.DeviceJobID,
+		Path: data.Path, DisplayName: data.DisplayName, CommandID: data.CommandID, Started: data.Started,
+	}); err != nil {
+		return err
+	}
+
+	if err := f.owner(ctx, deviceID, data); err != nil {
+		return err
+	}
+
+	held, err := f.metersOf(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+
+	// A meter left by a print whose end was never seen belongs to that
+	// print. It is dropped, and this print starts from now.
+	for tool, m := range held {
+		if m.JobID != data.JobID {
+			delete(held, tool)
+		}
+	}
+
+	if err = f.store.ClearMeters(ctx, deviceID); err != nil {
+		return err
+	}
+
+	for id, tool := range connectorapi.ReadTools(d.State).Tools {
+		if !metered(tool) {
+			continue
+		}
+
+		m, kept := held[string(id)]
+		if !kept {
+			m = &ledger.Meter{DeviceID: deviceID, Tool: string(id), JobID: data.JobID, Meter: usage.Start(readingOf(tool))}
+			held[string(id)] = m
+		}
+
+		if err = f.store.PutMeter(ctx, *m); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// owner records who a print that just began belongs to, as far as is known
+// now: the person the audit trail names for its command, else the printer's
+// default owner. A claim another extension made is not used up here. It is
+// read when the print ends, which is when the print is entered for good.
+func (f *Follower) owner(ctx context.Context, deviceID string, data event.JobStarted) error {
+	audit, err := f.store.AuthorizedBy(ctx, data.CommandID)
+	if err != nil {
+		return err
+	}
+
+	fallback, err := f.store.PrinterDefault(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+
+	subject, source := charge.Attribute(audit, "", fallback)
+
+	return f.store.SetOpenOwner(ctx, data.JobID, subject, source)
+}
+
+// meter counts what each tool of a printing machine fed since its last
+// reading. A machine with no print on its bed is left alone.
+func (f *Follower) meter(ctx context.Context, deviceID string) error {
+	held, err := f.metersOf(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+
+	jobID := ""
+	for _, m := range held {
+		jobID = m.JobID
+	}
+
+	if jobID == "" {
+		open, found, openErr := f.store.OpenJobOn(ctx, deviceID)
+		if openErr != nil || !found {
+			return openErr
+		}
+
+		jobID = open.JobID
+	}
+
+	f.mu.Lock()
+	tree := connectorapi.ReadTools(f.printers[deviceID].State)
+	f.mu.Unlock()
+
+	for id, tool := range tree.Tools {
+		if !metered(tool) {
+			continue
+		}
+
+		reading := readingOf(tool)
+
+		m, kept := held[string(id)]
+		if !kept {
+			// The tool reported its first odometer in the middle of the
+			// print. What it fed before is not known.
+			m = &ledger.Meter{DeviceID: deviceID, Tool: string(id), JobID: jobID, Meter: usage.Start(reading)}
+			held[string(id)] = m
+		} else {
+			before := *m
+			m.Add(reading)
+
+			if before.MM == m.MM && same(before.Last, m.Last) {
+				continue
+			}
+		}
+
+		if err = f.store.PutMeter(ctx, *m); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// settled enters a print in the ledger: what it consumed, at what price,
+// whose it is and who pays.
+func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobSettled) error {
+	d, _ := f.printer(ctx, deviceID)
+
+	// The telemetry of this window is already in the tree, so this counts
+	// what the tools fed up to the end.
+	if err := f.meter(ctx, deviceID); err != nil {
+		return err
+	}
+
+	held, err := f.metersOf(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+
+	finished := data.Outcome == event.JobFinished
+	print := usage.Print{
+		TotalMM: data.FilamentUsedMM, TotalKnown: data.FilamentUsedKnown,
+		Finished: finished, Progress: data.Progress,
+	}
+
+	tree := connectorapi.ReadTools(d.State)
+	for id, tool := range tree.Tools {
+		if tool.HasFeeder() || tool.Disabled {
+			continue
+		}
+
+		t := usage.Tool{ID: string(id), Active: tree.Active == id}
+
+		if tool.Material != nil {
+			t.Material = *tool.Material
+		}
+
+		if tool.Reported != nil {
+			t.MaterialUUID = tool.Reported.MaterialUUID
+			if tool.Reported.Type != "" {
+				t.Material = tool.Reported.Type
+			}
+		}
+
+		if m, ok := held[string(id)]; ok && m.JobID == data.JobID && m.Last.E != nil {
+			t.Metered, t.MeteredMM = true, m.MM
+		}
+
+		print.Tools = append(print.Tools, t)
+	}
+
+	// The slicer's figures for the file, when the host sent it here. They
+	// are used only where the printer measured nothing, or to split its one
+	// total between the tools.
+	kept, err := f.store.Estimates(ctx, deviceID, data.Path)
+	if err != nil {
+		return err
+	}
+
+	for _, e := range kept {
+		tool := strconv.Itoa(e.Index)
+		if mapped, ok := tree.GCodeToolMap[e.Index]; ok {
+			tool = string(mapped)
+		}
+
+		print.Estimates = append(print.Estimates, usage.Estimate{Tool: tool, Material: e.Material, MM: e.MM, Grams: e.Grams})
+	}
+
+	settings := f.settings()
+
+	book, err := f.store.Book(ctx)
+	if err != nil {
+		return err
+	}
+
+	recorded := Recorded{
+		JobID: data.JobID, DeviceID: deviceID, Outcome: data.Outcome, Currency: settings.Currency,
+	}
+
+	var lines []ledger.PricedLine
+
+	for _, l := range usage.Resolve(print) {
+		priced := ledger.PricedLine{Line: l}
+
+		if rule, ok := pricing.Resolve(book, pricing.Material{MaterialUUID: l.MaterialUUID, Type: l.Material}); ok {
+			priced.Priced, priced.RuleID, priced.MicrosPerGram = true, rule.ID, rule.MicrosPerGram
+			priced.CostMicros, priced.Currency = pricing.Cost(l.Grams, rule.MicrosPerGram), settings.Currency
+		} else {
+			recorded.Unpriced = true
+		}
+
+		recorded.Grams += l.Grams
+		recorded.CostMicros += priced.CostMicros
+		lines = append(lines, priced)
+	}
+
+	// The settled frame names no command. The started one did, and the
+	// ledger kept it on the print.
+	commandID := ""
+
+	if open, found, openErr := f.store.OpenJobOn(ctx, deviceID); openErr != nil {
+		return openErr
+	} else if found && open.JobID == data.JobID {
+		commandID = open.CommandID
+	}
+
+	audit, err := f.store.AuthorizedBy(ctx, commandID)
+	if err != nil {
+		return err
+	}
+
+	fallback, err := f.store.PrinterDefault(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+
+	claimed, err := f.store.TakeClaim(ctx, data.JobID, commandID, deviceID, data.Started, data.Ended)
+	if err != nil {
+		return err
+	}
+
+	subject, source := charge.Attribute(audit, claimed, fallback)
+	target, review := charge.Decide(settings.Policy, finished)
+
+	// The group the person is in now is copied onto the print, so a report
+	// by group does not change when they move.
+	var group groups.Group
+	if charge.IsPerson(subject) {
+		group = f.groups(ctx, subject)
+	}
+
+	var printing *int64
+	if data.TimePrintingKnown {
+		printing = &data.TimePrintingS
+	}
+
+	entered, err := f.store.SettleJob(ctx, ledger.Settlement{
+		Start: ledger.Start{
+			JobID: data.JobID, DeviceID: deviceID, DeviceName: d.Name, DeviceJobID: data.DeviceJobID,
+			Path: data.Path, DisplayName: data.DisplayName, Started: data.Started,
+		},
+		Ended: data.Ended, Outcome: data.Outcome, Progress: data.Progress, TimePrintingS: printing,
+		Subject: subject, Attribution: source, ChargeTo: target, Review: review,
+		GroupID: group.ID, GroupName: group.Name, Lines: lines,
+	})
+
+	f.mu.Lock()
+	delete(f.meters, deviceID)
+	f.mu.Unlock()
+
+	if err != nil || !entered {
+		return err
+	}
+
+	recorded.Subject, recorded.ChargeTo = subject, string(target)
+	f.notify(ctx, recorded)
+
+	return nil
+}
+
+// printer answers a printer as last read, reading it from the host when the
+// follower does not hold it. A printer the host does not answer for is an
+// empty record: the print is still entered, without a name.
+func (f *Follower) printer(ctx context.Context, id string) (deviceapi.Device, error) {
+	f.mu.Lock()
+	d, held := f.printers[id]
+	f.mu.Unlock()
+
+	if held {
+		return d, nil
+	}
+
+	return f.refresh(ctx, id)
+}
+
+// refresh reads one printer from the host again.
+func (f *Follower) refresh(ctx context.Context, id string) (deviceapi.Device, error) {
+	d, err := f.devices.Get(ctx, deviceapi.GetParams{ID: id})
+	if errors.Is(err, deviceapi.ErrNoDevice) {
+		return deviceapi.Device{ID: id}, nil
+	}
+
+	if err != nil {
+		return deviceapi.Device{ID: id}, fmt.Errorf("read printer %s: %w", id, err)
+	}
+
+	f.mu.Lock()
+	f.printers[id] = d
+	f.mu.Unlock()
+
+	return d, nil
+}
+
+// metersOf answers a printer's meters, reading them from the store the first
+// time. Only the follower's own goroutine calls it.
+func (f *Follower) metersOf(ctx context.Context, deviceID string) (map[string]*ledger.Meter, error) {
+	f.mu.Lock()
+	held, ok := f.meters[deviceID]
+	f.mu.Unlock()
+
+	if ok {
+		return held, nil
+	}
+
+	stored, err := f.store.Meters(ctx, deviceID)
+	if err != nil {
+		return nil, err
+	}
+
+	held = make(map[string]*ledger.Meter, len(stored))
+	for tool, m := range stored {
+		held[tool] = &m
+	}
+
+	f.mu.Lock()
+	f.meters[deviceID] = held
+	f.mu.Unlock()
+
+	return held, nil
+}
+
+// metered says a tool is one whose odometer is read: a head with a feeder
+// holds no filament of its own, its slots do, and Buddy reports an odometer
+// only from the slots.
+func metered(tool *connectorapi.Tool) bool {
+	return tool != nil && !tool.HasFeeder() && !tool.Disabled && tool.OdometerE != nil
+}
+
+func readingOf(tool *connectorapi.Tool) usage.Reading {
+	return usage.Reading{E: tool.OdometerE, ID: tool.OdometerID}
+}
+
+func same(a, b usage.Reading) bool {
+	return equal(a.E, b.E) && equal(a.ID, b.ID)
+}
+
+func equal[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+
+	return *a == *b
+}
+
+// deviceOf reads the device id out of an envelope's subject, device:<id>.
+func deviceOf(envelope event.Envelope) (string, bool) {
+	origin, err := event.ParseOrigin(envelope.Subject)
+	if err != nil || origin.Kind() != event.KindDevice {
+		return "", false
+	}
+
+	return origin.ID(), true
+}
