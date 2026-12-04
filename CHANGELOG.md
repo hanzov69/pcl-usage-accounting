@@ -35,5 +35,8 @@ refusal. Name the route and the setting key, never a function or a file.
 - A price names a filament by brand, product line, color and material type, or by a filament picked
   from Spool-Sync (`GET /filaments`). What was the "product name" of a price is now its color.
 - The page says which material types have recorded filament and no price.
+- A price is changed where it is listed. The old price is retired and stays on the prints it priced.
+- A filament picked from Spool-Sync is listed with a swatch, the nearest plain color name and its
+  color number, and a filament that already has a price is left out of the list.
 - Routes for other extensions: `GET /summary`, `GET /jobs`, `GET /jobs/{id}`, `GET /export`,
   and one `recorded` event for each print entered.

@@ -2,12 +2,54 @@
 
 An extension for the local-first [Prusa Connect](https://github.com/prusa3d/prusa-connect) server
 that keeps a ledger of the filament every print consumed, who printed it and what it cost, and
-reports usage and cost per person, printer and material.
+reports usage and cost per person, group, printer and material.
+
+It is made for a shared farm: a school, a makerspace, a lab or an office where several people
+print on the same machines and somebody wants to know where the filament went.
 
 Status: pre-release, built and tested against Prusa Connect `0.1.0-beta.3`. Not yet on the
-marketplace.
+marketplace. See [Trying it](#trying-it).
 
-## What it does
+## Best with Spool-Sync
+
+Usage Accounting is built to sit beside
+[Spool-Sync for Prusa Connect](https://github.com/Spool-Sync/connect-plugin), and that is the
+setup we recommend. Spool-Sync is the inventory: it knows your filaments and spools and which
+spool is on which tool. Usage Accounting is the ledger: who printed, what it took, what it cost.
+Neither repeats the other's work.
+
+With Spool-Sync installed:
+
+- **A print is entered from the spool.** When a print ends, Usage Accounting asks Spool-Sync what
+  the print took off each spool and records that, with the spool's brand, product line, color and
+  id on the line.
+- **A price is written once per filament.** The Prices view lists the filaments Spool-Sync has
+  stock of. Pick one, type a price per kilogram, and every print on a spool of that filament is
+  priced by it. The price follows the filament's id, so renaming it in Spool-Sync changes nothing.
+- **Nothing is kept twice.** Usage Accounting holds no spools and no filament definitions. A
+  filament that already has a price leaves the list to pick from.
+- **Nothing falls through.** A tool Spool-Sync counted nothing for, such as one with no spool
+  assigned, is entered from Usage Accounting's own measurement and priced by the material type.
+
+It works with the Spool-Sync extension whether that is connected to a Spool-Sync server or keeps
+its own inventory. Install Spool-Sync, assign spools to tools on each printer's Tools tab, and
+Usage Accounting finds it by itself. There is nothing to configure here.
+
+## What it works with
+
+| with | what you gain |
+| --- | --- |
+| [Spool-Sync](https://github.com/Spool-Sync/connect-plugin) | Usage per spool, the filament's brand, product line and color on every print, and prices linked to your inventory. See above. |
+| [Access & Groups](https://github.com/hanzov69/pcl-access-groups) | Reports by group, such as a class, a team or a department: each print counts under the group its person was in when it ended. It also lists people who sign in through an identity provider, and gives ordinary users the access they need to open the page and see their own costs. |
+| A queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
+| [PCL-U1-Driver](https://github.com/hanzov69/PCL-U1-Driver) 0.1.9 or later | Per-head measurement on a Snapmaker U1. |
+
+Each of these is optional and is found when installed. None needs a setting here.
+
+## On its own
+
+With no other extension installed, Usage Accounting still does the whole job for a farm that does
+not track spools:
 
 - **Measures** each print per tool from the printer's odometers. A printer that reports only one
   total for the print has it split between the tools by the slicer's figures, and a printer that
@@ -15,22 +57,43 @@ marketplace.
 - **Attributes** each print to the person who started it, read from the server's audit trail. A
   print nobody is named for goes to the printer's default owner, or is left unassigned. An
   administrator can reassign a print, and each change is kept.
-- **Works with Spool-Sync.** Where the Spool-Sync extension is installed, a print's lines come from
-  its count of what the print took off each spool, with the spool's brand, product line and color
-  copied onto the line. This extension keeps no spools and no filaments of its own. A tool
-  Spool-Sync counted nothing for, and a server without it, are entered from this extension's own
-  measurement.
-- **Prices** filament from a price book. A price is written for a filament picked from Spool-Sync
-  and matched by that filament's id, or by brand, product line, color and material type where
-  there is no Spool-Sync. A price for a material type alone covers everything else of that type.
-  The most specific match wins, and a print keeps the price it had when it ended.
-- **Names the filament.** A printer reports only the material type. In the Prints view a print's
-  filament can be set afterwards to a product of the price book, which prices it again and records
-  the change.
-- **Groups.** With the Access & Groups extension installed, each print is counted under the group
-  its person was in when it ended.
-- **Reports** usage and cost by person, group, printer and material over a period, with a CSV
-  export. Prints still running are listed with who started them.
+- **Prices** filament from its own price book: a price per kilogram for a material type (PLA), or
+  for a brand, product line and color. The most specific match wins.
+- **Names the filament by hand.** A printer reports only the material type. In the Prints view an
+  administrator can say which filament of the price book a print used, which prices it again.
+- **Reports** usage and cost by person, printer and material over a period, with a CSV export.
+  Prints still running are listed with who started them, and the printer's own page says who it
+  is printing for.
+- **Decides who pays for a failed print**: the person, the farm's overhead, or the person with the
+  print held for an administrator to review.
+
+What it does not do alone: report by group, which needs Access & Groups, and know which spool or
+which exact filament a print used, which needs Spool-Sync or a person saying so.
+
+## How a print is measured
+
+The best source a print has is used, and the line records which:
+
+1. **Spool-Sync**: its count of what the print took off each spool.
+2. **Printer, per tool**: the tool's own odometer, read while the print ran.
+3. **Printer, print total**: the one total the printer reports, split between tools by the
+   slicer's figures.
+4. **Slicer estimate**: the file's own figures, scaled by progress for a print that did not finish.
+
+## How a price is found
+
+A print's line takes the most specific price that fits it:
+
+1. the price for that exact filament, by its Spool-Sync id;
+2. a price that names its brand, product line or color;
+3. the price for its material type alone.
+
+Write a price for each material type you print, as well as any for exact filaments. The type
+price is what covers a print with no spool assigned, or a filament nobody has priced yet. When
+recorded filament has no price at all, the page says which material types are missing one.
+
+A print keeps the price it had when it ended. Changing a price affects prints from then on, and
+the old price stays on record for the prints it priced.
 
 ## Who sees what
 
@@ -47,9 +110,12 @@ marketplace.
 2. **Grant it the audit trail.** The install cannot grant `view_audit`. Until an administrator
    gives the module (`sink:usage-accounting`) the manager role on the printers, or on the
    organization, no print is attributed to the person who started it.
-3. Open **Accounting → Prices** and add at least one price. Prints recorded before a price
-   existed can be priced afterwards from the banner on the page.
+3. Open **Accounting → Prices** and add prices: one for each material type, and one for each
+   filament you want priced apart. Prints recorded before a price existed can be priced
+   afterwards from the banner on the page.
 4. Optionally set a default owner on printers people start prints at by hand.
+5. If Spool-Sync or Access & Groups is installed, restart the Prusa Connect server once after
+   installing this extension. See the first of the [known limits](#known-limits).
 
 Settings (`resources.sink.usage-accounting.config`):
 
@@ -58,25 +124,40 @@ Settings (`resources.sink.usage-accounting.config`):
 | `currency` | `USD` | the currency code of every price and cost |
 | `failed_print_policy` | `charge_user` | who pays for a print that did not finish: `charge_user`, `overhead`, or `review` (charge the person and hold for an administrator) |
 
+## Trying it
+
+Until it is on the marketplace, build it and install the build:
+
+```bash
+make release   # release/: module.yaml, ui/, one binary per platform
+prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.0 -config <your config.yaml> -from release -approve
+```
+
+`make install` does the same into a throwaway server under `bin/try` and prints how to start it.
+
 ## Known limits
 
-- A price for a filament applies only to prints whose line names that filament. Write a price for
-  each material type alone as well. The page says which types have recorded filament and no price.
-- Spool-Sync passes a filament's color as #RRGGBB and not as a name, so a line and a price taken
-  from it show a swatch.
-- Seen on Prusa Connect 0.1.0-beta.2 and 0.1.0-beta.3: after installing or upgrading this extension
-  beside Access & Groups or Spool-Sync, its calls to them may be refused until the server itself
-  is restarted. The log says "did not name ... under calls" or "serves no method routes.call".
+- Seen on Prusa Connect 0.1.0-beta.2 and 0.1.0-beta.3: after installing or upgrading this
+  extension beside Access & Groups or Spool-Sync, its calls to them may be refused until the
+  server itself is restarted. The log says "did not name ... under calls" or "serves no method
+  routes.call". Until then prints are entered from this extension's own measurement, and there is
+  no report by group.
+- Spool-Sync passes a filament's color as #RRGGBB and not as a name. A line and a price taken
+  from it show a swatch, the nearest plain color name and the number, so two close shades can
+  read the same word.
+- Changing where spools are kept never rewrites the ledger. A print keeps the figures, the names
+  and the price it was entered with.
 - A print started by another extension, such as a queue, is attributed to that extension unless
   it tells this one who the print is for (see below). It can be reassigned by hand afterwards.
 - A printer that measures nothing, such as one that reports neither odometers nor a print total,
-  has its prints entered from the slicer's estimate, scaled by progress for a print that did not
-  finish. That works only for a file the server sent to the printer. A file already on the printer,
-  or put there some other way, is entered with unknown usage.
+  has its prints entered from the slicer's estimate. That works only for a file the server sent
+  to the printer. A file already on the printer, or put there some other way, is entered with
+  unknown usage.
 - If this extension is not running when a print starts, the filament fed before it came back is
   not counted.
-- Groups are held by the Access & Groups extension (`pcl-access-groups`). Without it there is no
-  report by group.
+- Only material is costed. Machine time, electricity and fees are not.
+- The server offers no place for an extension to add a column to its Jobs page, so a print's
+  owner and cost are shown on the Accounting page and on the printer's own page.
 
 ## For other extensions
 
@@ -118,6 +199,8 @@ names a server. After a change to `openapi.json`, run `make client` and commit w
 | `internal/usage`, `internal/pricing`, `internal/charge` | the arithmetic, with no I/O |
 | `internal/ledger` | the database, one set of statements for SQLite and Postgres |
 | `internal/follow` | reads the event stream and writes the ledger |
+| `internal/spools` | asks the Spool-Sync extension what a print used and which filaments it holds |
+| `internal/groups` | asks the Access & Groups extension which group a person is in |
 | `internal/routes` | the HTTP routes and every error code |
 | `migrations/` | the schema, per engine |
 | `ui/` | the page; `client/` the typed client generated from `openapi.json` |
