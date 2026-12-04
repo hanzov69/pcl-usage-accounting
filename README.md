@@ -10,6 +10,8 @@ print on the same machines and somebody wants to know where the filament went.
 Status: pre-release, built and tested against Prusa Connect `0.1.0-beta.3`. Not yet on the
 marketplace. See [Trying it](#trying-it).
 
+![Usage and cost by group over a period](docs/summary.jpg)
+
 ## Best with Spool-Sync
 
 Usage Accounting is built to sit beside
@@ -30,6 +32,8 @@ With Spool-Sync installed:
   filament that already has a price leaves the list to pick from.
 - **Nothing falls through.** A tool Spool-Sync counted nothing for, such as one with no spool
   assigned, is entered from Usage Accounting's own measurement and priced by the material type.
+
+![The price book, with prices linked to Spool-Sync filaments](docs/prices.jpg)
 
 It works with the Spool-Sync extension whether that is connected to a Spool-Sync server or keeps
 its own inventory. Install Spool-Sync, assign spools to tools on each printer's Tools tab, and
@@ -69,6 +73,8 @@ not track spools:
 
 What it does not do alone: report by group, which needs Access & Groups, and know which spool or
 which exact filament a print used, which needs Spool-Sync or a person saying so.
+
+![The prints of a period, with who printed each, the filament, how it was measured and the cost](docs/prints.jpg)
 
 ## How a print is measured
 

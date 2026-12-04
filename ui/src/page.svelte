@@ -721,6 +721,14 @@
                   <TableCell>
                     {#each job.lines as line (line.id)}
                       {@const products = productsFor(line)}
+                      <!-- A line the spool extension counted already says
+                           which filament it was. Only a line this module
+                           measured can be said to be another. -->
+                      {@const choosable =
+                        job.ended &&
+                        admin &&
+                        (line.spool_source ?? '') === '' &&
+                        products.length > 1}
                       <div class="flex items-center gap-2">
                         {#if swatchOf(line.color) !== ''}
                           <span
@@ -729,18 +737,20 @@
                             aria-hidden="true"
                           ></span>
                         {/if}
-                        <span
-                          >{filamentLabel({
-                            brand: line.brand,
-                            name: line.name,
-                            color: line.color,
-                            type: line.material,
-                          }) || t('usage-accounting.material.unknown')}</span
-                        >
-                        <!-- A line the spool extension counted already says
-                             which filament it was. Only a line this module
-                             measured can be said to be another. -->
-                        {#if job.ended && admin && (line.spool_source ?? '') === '' && products.length > 1}
+                        <!-- A line named as a filament of the price book
+                             reads its name in the list beside it, so the
+                             name is not written twice. -->
+                        {#if !choosable || productOf(line) === REPORTED}
+                          <span
+                            >{filamentLabel({
+                              brand: line.brand,
+                              name: line.name,
+                              color: line.color,
+                              type: line.material,
+                            }) || t('usage-accounting.material.unknown')}</span
+                          >
+                        {/if}
+                        {#if choosable}
                           <Select
                             value={productOf(line)}
                             onValueChange={(next: string) =>
@@ -756,7 +766,7 @@
                                   file: job.display_name || job.job_id,
                                 },
                               )}
-                              class="w-fit"
+                              class="w-fit max-w-80"
                             >
                               <SelectValue />
                             </SelectTrigger>
