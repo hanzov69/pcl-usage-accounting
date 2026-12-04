@@ -400,12 +400,18 @@ func (f *Follower) estimate(ctx context.Context, deviceID string, data event.Tra
 
 	info, err := f.files.Stat(ctx, storageapi.StatParams{Storage: data.Storage, Path: data.Source})
 	if err != nil {
-		f.log.DebugContext(ctx, "the file sent to a printer could not be read", "path", data.Source, "error", err)
+		// Said aloud: without it a print on a printer that measures nothing
+		// comes out with unknown usage and nobody can tell why.
+		f.log.WarnContext(ctx, "the slicer's figures of a file sent to a printer could not be read",
+			"storage", data.Storage, "path", data.Source, "error", err)
 
 		return
 	}
 
 	if info.Print == nil {
+		f.log.InfoContext(ctx, "a file sent to a printer carries no slicer figures",
+			"storage", data.Storage, "path", data.Source)
+
 		return
 	}
 
@@ -420,6 +426,9 @@ func (f *Follower) estimate(ctx context.Context, deviceID string, data event.Tra
 			Index: filament.Index, Material: filament.Material, MM: filament.FilamentMM, Grams: filament.FilamentG,
 		})
 	}
+
+	f.log.InfoContext(ctx, "kept the slicer's figures of a file sent to a printer",
+		"device", deviceID, "path", data.Destination, "tools", len(estimates))
 
 	if err = f.store.PutEstimates(ctx, deviceID, data.Destination, estimates); err != nil {
 		f.log.WarnContext(ctx, "the slicer's figures were not kept", "path", data.Destination, "error", err)
