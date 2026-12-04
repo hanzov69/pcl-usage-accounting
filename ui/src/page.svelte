@@ -47,7 +47,15 @@
     type Status,
     type SummaryRow,
   } from './api';
-  import { lastDays, microsOf, money, nameOf, weight } from './format';
+  import {
+    lastDays,
+    MICROS_PER_UNIT,
+    microsOf,
+    money,
+    nameOf,
+    plainColorOf,
+    weight,
+  } from './format';
   import { heldHost } from './host';
 
   const host = heldHost();
@@ -236,9 +244,19 @@
     return row.key || t('usage-accounting.material.unknown');
   };
 
-  /** A color for a person to read: a name as written, and nothing for a #RRGGBB, which is drawn as a swatch. */
-  const colorName = (color: string | undefined): string =>
-    color === undefined || color.startsWith('#') ? '' : color;
+  /**
+   * A color for a person to read: a name as it was written, or for a #RRGGBB
+   * the plain color nearest it with the number beside it, so two filaments of
+   * one maker and type can be told apart in a list that draws no swatch.
+   */
+  const colorName = (color: string | undefined): string => {
+    if (color === undefined || color === '') return '';
+    const plain = plainColorOf(color);
+
+    return plain === undefined
+      ? color
+      : `${t(`usage-accounting.color.${plain}`)} ${color.toUpperCase()}`;
+  };
 
   /** The #RRGGBB of a color that is one, to draw as a swatch, and empty for a name or for none. */
   const swatchOf = (color: string | undefined): string =>
@@ -335,11 +353,53 @@
       : { ...NO_PRICE, perKg: price.perKg };
   };
 
+  /**
+   * The held filaments that have no price yet. One that has a price is
+   * changed in the list below and not written a second time, which also
+   * keeps this list to what is still to do.
+   */
+  const unpriced = $derived(
+    held.filter(
+      (filament) =>
+        !(rules ?? []).some(
+          (rule) =>
+            (rule.material_uuid ?? '').toLowerCase() ===
+            filament.uuid.toLowerCase(),
+        ),
+    ),
+  );
+
+  /** The price being changed in the list, and what is typed for it. */
+  let editing = $state<{ id: number; perKg: string } | undefined>(undefined);
+
+  /**
+   * Gives a rule a new price. The rule itself is never rewritten: a new one
+   * for the same filament takes its place and the old one is retired, so a
+   * print priced by the old one still names it.
+   */
+  const savePrice = async (rule: Rule): Promise<void> => {
+    const micros = microsOf(editing?.perKg ?? '');
+    if (micros === undefined) return;
+    await write(() =>
+      ledger.addPrice({
+        material_uuid: rule.material_uuid ?? '',
+        filament_source: rule.filament_source ?? '',
+        type: rule.type ?? '',
+        brand: rule.brand ?? '',
+        name: rule.name ?? '',
+        color: rule.color ?? '',
+        micros_per_kg: micros,
+      }),
+    );
+    if (fault === undefined) editing = undefined;
+  };
+
   const heldItems = $derived([
-    { value: BY_NAME, label: t('usage-accounting.prices.byName') },
-    ...held.map((filament) => ({
+    { value: BY_NAME, label: t('usage-accounting.prices.byName'), color: '' },
+    ...unpriced.map((filament) => ({
       value: filament.uuid,
       label: filamentLabel(filament),
+      color: filament.color,
     })),
   ]);
 
@@ -805,7 +865,7 @@
           class="flex flex-wrap items-center gap-2"
           onsubmit={(event) => void addPrice(event)}
         >
-          {#if held.length > 0}
+          {#if unpriced.length > 0}
             <Select
               value={price.filament === '' ? BY_NAME : price.filament}
               onValueChange={(next: string) =>
@@ -821,7 +881,18 @@
               </SelectTrigger>
               <SelectContent aria-label={t('usage-accounting.prices.pick')}>
                 {#each heldItems as item (item.value)}
-                  <SelectItem value={item.value}>{item.label}</SelectItem>
+                  <SelectItem value={item.value}>
+                    <span class="flex items-center gap-2">
+                      {#if swatchOf(item.color) !== ''}
+                        <span
+                          class="size-3 shrink-0 rounded-full border border-black/10"
+                          style={`background:${swatchOf(item.color)}`}
+                          aria-hidden="true"
+                        ></span>
+                      {/if}
+                      {item.label}
+                    </span>
+                  </SelectItem>
                 {/each}
               </SelectContent>
             </Select>
@@ -921,22 +992,69 @@
                       {/if}
                     </span>
                   </TableCell>
-                  <TableCell class="text-end"
-                    >{money(rule.micros_per_kg, currency)}</TableCell
-                  >
-                  <TableCell class="text-end">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      aria-label={t('usage-accounting.prices.retireOf', {
-                        what: ruleLabel(rule),
-                      })}
-                      disabled={busy}
-                      onclick={() =>
-                        void write(() => ledger.retirePrice(rule.id))}
-                      >{t('usage-accounting.prices.retire')}</Button
+                  {#if editing?.id === rule.id}
+                    {@const typing = editing}
+                    <TableCell class="text-end">
+                      <Input
+                        name="new-price"
+                        autocomplete="off"
+                        inputmode="decimal"
+                        class="ms-auto w-32"
+                        aria-label={t('usage-accounting.prices.newPriceOf', {
+                          what: ruleLabel(rule),
+                        })}
+                        value={typing.perKg}
+                        oninput={(e: Event) =>
+                          (editing = { id: rule.id, perKg: typed(e) })}
+                      />
+                    </TableCell>
+                    <TableCell class="text-end whitespace-nowrap">
+                      <Button
+                        size="sm"
+                        disabled={busy || microsOf(typing.perKg) === undefined}
+                        onclick={() => void savePrice(rule)}
+                        >{t('usage-accounting.prices.save')}</Button
+                      >
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onclick={() => (editing = undefined)}
+                        >{t('usage-accounting.prices.cancel')}</Button
+                      >
+                    </TableCell>
+                  {:else}
+                    <TableCell class="text-end"
+                      >{money(rule.micros_per_kg, currency)}</TableCell
                     >
-                  </TableCell>
+                    <TableCell class="text-end whitespace-nowrap">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={t('usage-accounting.prices.editOf', {
+                          what: ruleLabel(rule),
+                        })}
+                        disabled={busy}
+                        onclick={() => {
+                          fault = undefined;
+                          editing = {
+                            id: rule.id,
+                            perKg: String(rule.micros_per_kg / MICROS_PER_UNIT),
+                          };
+                        }}>{t('usage-accounting.prices.edit')}</Button
+                      >
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={t('usage-accounting.prices.retireOf', {
+                          what: ruleLabel(rule),
+                        })}
+                        disabled={busy}
+                        onclick={() =>
+                          void write(() => ledger.retirePrice(rule.id))}
+                        >{t('usage-accounting.prices.retire')}</Button
+                      >
+                    </TableCell>
+                  {/if}
                 </TableRow>
               {/each}
             </TableBody>
