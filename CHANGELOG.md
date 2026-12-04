@@ -30,5 +30,10 @@ refusal. Name the route and the setting key, never a function or a file.
 - Prints still running are listed, with who started them.
 - With the Access & Groups extension, a print is counted under its person's group: `GET /summary?by=group`,
   and `POST /groups/refresh` gives earlier prints a group.
+- With the Spool-Sync extension, a print is entered from its count of what the print took off each
+  spool, and priced by the spool's filament.
+- A price names a filament by brand, product line, color and material type, or by a filament picked
+  from Spool-Sync (`GET /filaments`). What was the "product name" of a price is now its color.
+- The page says which material types have recorded filament and no price.
 - Routes for other extensions: `GET /summary`, `GET /jobs`, `GET /jobs/{id}`, `GET /export`,
   and one `recorded` event for each print entered.

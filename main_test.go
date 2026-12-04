@@ -130,6 +130,7 @@ func TestEveryRouteIsDocumented(t *testing.T) {
 		"/claims":                          {http.MethodPut},
 		"/groups/refresh":                  {http.MethodPost},
 		"/prices":                          {http.MethodGet, http.MethodPost},
+		"/filaments":                       {http.MethodGet},
 		"/prices/{id}":                     {http.MethodDelete},
 		"/prices/apply":                    {http.MethodPost},
 		"/printers":                        {http.MethodGet},

@@ -21,6 +21,7 @@
 //	PUT    /claims                another extension says who a print belongs to
 //	POST   /groups/refresh        give earlier prints the group their person is in now
 //	GET    /export                the prints as CSV
+//	GET    /filaments             the filaments the spool extension holds, to write a price for
 //	GET    /prices                the price book
 //	POST   /prices                add a price rule
 //	DELETE /prices/{id}           retire a price rule
@@ -76,6 +77,7 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/routes"
+	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
 )
 
 // manifestYAML is module.yaml, built into the binary. The host refuses a
@@ -255,11 +257,25 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					log.WarnContext(ctx, "the group of a person could not be read", "subject", subject, "why", why)
 				})
 
-				follower := follow.New(deviceapi.NewClient(conn),
+				// The spool extension, asked through the host. Where it is
+				// not installed every question answers "not there" and prints
+				// are entered from this module's own count.
+				// Each reason is said once: a server without the extension
+				// would otherwise say so at the end of every print.
+				var said sync.Map
+
+				spoolsOf := spools.New(routesapi.NewClient(conn), func(ctx context.Context, what, why string) {
+					if _, already := said.LoadOrStore(why, true); !already {
+						log.WarnContext(ctx, "the spool extension did not answer, so prints are entered from this module's own count",
+							"route", what, "why", why)
+					}
+				})
+
+				follower := follow.NewWithSpools(deviceapi.NewClient(conn),
 					func(ctx context.Context, p busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
 						return busapi.Subscribe(ctx, conn, p, onWindow)
 					},
-					store, settings, groupOf, storageapi.NewClient(conn),
+					store, settings, groupOf, storageapi.NewClient(conn), spoolsOf,
 					// A module is silent until an operator says what it may
 					// publish, so a refused emission is not a failure: the
 					// print is in the ledger either way.
@@ -270,7 +286,8 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					}, log)
 
 				opened.swap(db,
-					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log),
+					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log).
+						WithFilaments(spoolsOf),
 					follower.Run)
 
 				fmt.Fprintf(os.Stderr, "%s keeps its ledger in %s at schema version %d\n",

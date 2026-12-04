@@ -24,6 +24,9 @@ const (
 	// SourceEstimate is the slicer's estimate from the file, scaled by the
 	// progress of a print that did not finish.
 	SourceEstimate Source = "slicer_estimate"
+	// SourceSpoolSync is the spool extension's own count of what the print
+	// took off each spool.
+	SourceSpoolSync Source = "spool_sync"
 )
 
 // The density and the diameter taken when the material names none.

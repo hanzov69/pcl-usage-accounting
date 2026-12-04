@@ -79,10 +79,17 @@ permissions:
 # The extension that holds groups, when it is installed. This module asks it
 # which group a person is in when their print ends, and counts the print
 # under that group. Without it every report but the one by group is the same.
+#
+# The spool extension, Spool-Sync, when it is installed. It knows which spool
+# is on which tool and what a print took off it, and this module copies that
+# onto the print and prices it by the spool's filament. Without it a print is
+# entered from what this module measures itself.
 suggest:
   com.github.aux.hanzov69.pcl-access-groups: "Puts people in groups, so usage and cost can be reported per group"
+  com.github.aux.spool-sync.connect-plugin: "Says which spool a print used, so its cost follows the spool's filament"
 calls:
   - com.github.aux.hanzov69.pcl-access-groups
+  - com.github.aux.spool-sync.connect-plugin
 
 # Ask whether the person calling may operate this kind of module, which is
 # how an administrator of the ledger is told from a person who sees only

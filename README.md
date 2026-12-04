@@ -4,7 +4,7 @@ An extension for the local-first [Prusa Connect](https://github.com/prusa3d/prus
 that keeps a ledger of the filament every print consumed, who printed it and what it cost, and
 reports usage and cost per person, printer and material.
 
-Status: pre-release, built and tested against Prusa Connect `0.1.0-beta.2`. Not yet on the
+Status: pre-release, built and tested against Prusa Connect `0.1.0-beta.3`. Not yet on the
 marketplace.
 
 ## What it does
@@ -15,9 +15,15 @@ marketplace.
 - **Attributes** each print to the person who started it, read from the server's audit trail. A
   print nobody is named for goes to the printer's default owner, or is left unassigned. An
   administrator can reassign a print, and each change is kept.
-- **Prices** filament from a price book: per material type (PLA), brand, product name or exact
-  OpenPrintTag material, the most specific match winning. A print keeps the price it had when it
-  ended.
+- **Works with Spool-Sync.** Where the Spool-Sync extension is installed, a print's lines come from
+  its count of what the print took off each spool, with the spool's brand, product line and color
+  copied onto the line. This extension keeps no spools and no filaments of its own. A tool
+  Spool-Sync counted nothing for, and a server without it, are entered from this extension's own
+  measurement.
+- **Prices** filament from a price book. A price is written for a filament picked from Spool-Sync
+  and matched by that filament's id, or by brand, product line, color and material type where
+  there is no Spool-Sync. A price for a material type alone covers everything else of that type.
+  The most specific match wins, and a print keeps the price it had when it ended.
 - **Names the filament.** A printer reports only the material type. In the Prints view a print's
   filament can be set afterwards to a product of the price book, which prices it again and records
   the change.
@@ -54,9 +60,13 @@ Settings (`resources.sink.usage-accounting.config`):
 
 ## Known limits
 
-- Seen on Prusa Connect 0.1.0-beta.2: after installing or upgrading this extension beside Access &
-  Groups, the report by group may stay empty until the server itself is restarted. The log line
-  "the group of a person could not be read" says why.
+- A price for a filament applies only to prints whose line names that filament. Write a price for
+  each material type alone as well. The page says which types have recorded filament and no price.
+- Spool-Sync passes a filament's color as #RRGGBB and not as a name, so a line and a price taken
+  from it show a swatch.
+- Seen on Prusa Connect 0.1.0-beta.2 and 0.1.0-beta.3: after installing or upgrading this extension
+  beside Access & Groups or Spool-Sync, its calls to them may be refused until the server itself
+  is restarted. The log says "did not name ... under calls" or "serves no method routes.call".
 - A print started by another extension, such as a queue, is attributed to that extension unless
   it tells this one who the print is for (see below). It can be reassigned by hand afterwards.
 - A printer that measures nothing, such as one that reports neither odometers nor a print total,

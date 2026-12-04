@@ -44,6 +44,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/filaments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The filaments a price can be written for
+         * @description The filaments the spool extension has stock of, so a price is written by picking one and is then matched by the filament's id. Without that extension it answers none, and prices are written by brand, product line, color and type. The host takes view_resource on the module's instance before this is called.
+         */
+        get: operations["list-filaments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/groups/refresh": {
         parameters: {
             query?: never;
@@ -118,7 +138,7 @@ export interface paths {
         get?: never;
         /**
          * Say which filament a print consumed
-         * @description Records the maker and the product of the filament one line of a settled print consumed, which a printer does not report, and prices the line again by the rule that now matches. The change is recorded with who made it. Empty names put the line back to what the printer reported. A line the print does not have is refused with LINE_NOT_FOUND. The host takes operate_resource on the module's instance before this is called.
+         * @description Records which filament one line of a settled print consumed, which a printer does not report, and prices the line again by the rule that now matches. The change is recorded with who made it. Empty names put the line back to what the printer reported. A line the print does not have is refused with LINE_NOT_FOUND. The host takes operate_resource on the module's instance before this is called.
          */
         put: operations["set-line-material"];
         post?: never;
@@ -306,7 +326,7 @@ export interface components {
              * @description The module's own code. It is outside the core's registry, so it starts with the module's short name.
              * @enum {string}
              */
-            code: "materials/ACCESS_UNKNOWN" | "materials/BUSY" | "materials/IMPORT_RUNNING" | "materials/INVALID_QUERY" | "materials/LOCATIONS_FULL" | "materials/LOCATION_INVALID" | "materials/LOCATION_TAKEN" | "materials/MATERIAL_INVALID" | "materials/MATERIAL_IN_USE" | "materials/MERGE_REFUSED" | "materials/NOT_FOUND" | "materials/NOT_OPERATOR" | "materials/NOT_REPORTED" | "materials/NO_PRINCIPAL" | "materials/SHELF_FULL" | "materials/SPOOL_ARCHIVED" | "materials/SPOOL_ASSIGNED" | "materials/SPOOL_INVALID" | "materials/SPOOL_ON_ANOTHER_TOOL" | "materials/STORE_FAILED" | "materials/TOOL_REFUSED";
+            code: "materials/ACCESS_UNKNOWN" | "materials/BUSY" | "materials/CATALOGUE_MANAGED" | "materials/IMPORT_RUNNING" | "materials/INVALID_QUERY" | "materials/LOCATIONS_FULL" | "materials/LOCATION_INVALID" | "materials/LOCATION_TAKEN" | "materials/MATERIAL_INVALID" | "materials/MATERIAL_IN_USE" | "materials/MERGE_REFUSED" | "materials/NOT_FOUND" | "materials/NOT_OPERATOR" | "materials/NOT_REPORTED" | "materials/NO_PRINCIPAL" | "materials/SHELF_FULL" | "materials/SPOOL_ARCHIVED" | "materials/SPOOL_ASSIGNED" | "materials/SPOOL_INVALID" | "materials/SPOOL_ON_ANOTHER_TOOL" | "materials/STORE_FAILED" | "materials/TOOL_REFUSED" | "materials/UPLOAD_NOT_APPROVED";
             /** @description What went wrong, in one English phrase that never varies. */
             title: string;
             /** @description What went wrong this time. */
@@ -339,6 +359,8 @@ export interface components {
             pending_review: number;
             /** @description How many prints are attributed to nobody. */
             unassigned_prints: number;
+            /** @description The material types that have a line no rule priced. A price for each type alone would cost everything of that type. */
+            unpriced_types: string[];
         };
         SummaryRow: {
             /** @description The person's subject, the group's name, the printer's id or the material type. Empty is nobody or no group, and #overhead is the farm's overhead. */
@@ -372,10 +394,16 @@ export interface components {
         Line: {
             /** @description The line's id, which names it when its filament is set. */
             id: number;
-            /** @description The maker a person said the filament was. A printer reports none. */
+            /** @description The filament's maker, from the spool extension or a person. A printer reports none. */
             brand?: string;
-            /** @description The product a person said the filament was. */
+            /** @description The filament's product line. */
             name?: string;
+            /** @description The filament's color: a name a person gave, or #RRGGBB from the spool extension. */
+            color?: string;
+            /** @description The spool the line was taken from, by the spool extension's id. */
+            spool_id?: string;
+            /** @description The extension that said which spool, such as spool-sync. */
+            spool_source?: string;
             /** @description The tool's id in the printer's tool tree. */
             tool: string;
             /** @description The material type, such as PLA. */
@@ -387,10 +415,10 @@ export interface components {
             /** @description Its weight in grams. */
             grams: number;
             /**
-             * @description Where the millimetres came from.
+             * @description Where the figures came from: this module's own measurement, or the spool extension's count.
              * @enum {string}
              */
-            source: "odometer" | "job_total" | "slicer_estimate";
+            source: "odometer" | "job_total" | "slicer_estimate" | "spool_sync";
             /** @description Whether a rule priced the line. */
             priced: boolean;
             /** @description The rule that priced it. */
@@ -521,12 +549,36 @@ export interface components {
             /** @description The print the claim was about, when it had already ended. */
             job_id?: string;
         };
-        /** @description Which filament a line consumed, by its maker and product. */
+        /** @description Which filament a line consumed. Every field empty puts the line back to what the printer reported. */
         Filament: {
-            /** @description The maker. Empty puts the line back to what the printer reported. */
+            /** @description The filament's id, where it has one. */
+            material_uuid?: string;
+            /** @description The maker. */
             brand?: string;
-            /** @description The product. */
+            /** @description The product line. */
             name?: string;
+            /** @description The color. */
+            color?: string;
+        };
+        HeldFilament: {
+            /** @description The filament's id in the spool extension. */
+            uuid: string;
+            /** @description The maker. */
+            brand: string;
+            /** @description The product line. */
+            name: string;
+            /** @description The material type. */
+            type: string;
+            /** @description The color, as #RRGGBB. */
+            color: string;
+        };
+        Filaments: {
+            /** @description Whether the spool extension could be asked. false means prices are written by name. */
+            available: boolean;
+            /** @description The extension the filaments are kept in, such as spool-sync. Empty when none. */
+            source: string;
+            /** @description The filaments it has stock of. */
+            filaments: components["schemas"]["HeldFilament"][];
         };
         Stamped: {
             /** @description How many prints were given a group. */
@@ -539,14 +591,18 @@ export interface components {
         Rule: {
             /** @description The rule's id. */
             id: number;
-            /** @description One exact material of the OpenPrintTag catalogue. */
+            /** @description One exact filament by its id. A rule that names one matches by it alone. */
             material_uuid?: string;
             /** @description The maker. */
             brand?: string;
             /** @description The product line. */
             name?: string;
+            /** @description The color. */
+            color?: string;
             /** @description The material type, such as PLA. */
             type?: string;
+            /** @description Where a filament named by id is kept, such as spool-sync. */
+            filament_source?: string;
             /** @description The price of one gram, in millionths of the currency unit. */
             micros_per_gram: number;
             /** @description The price of one kilogram, in millionths of the currency unit. */
@@ -572,14 +628,18 @@ export interface components {
         };
         /** @description A price rule. It matches a material on every field it sets, and a rule that sets none is the default price. */
         NewRule: {
-            /** @description One exact material of the OpenPrintTag catalogue. */
+            /** @description One exact filament by its id, as the spool extension gives it. The names beside it are then only what it was called, kept to show a person. */
             material_uuid?: string;
             /** @description The maker. */
             brand?: string;
             /** @description The product line. */
             name?: string;
+            /** @description The color. */
+            color?: string;
             /** @description The material type, such as PLA. */
             type?: string;
+            /** @description Where a filament named by id is kept, such as spool-sync. */
+            filament_source?: string;
             /** @description The price of one kilogram, in millionths of the currency unit. */
             micros_per_kg: number;
         };
@@ -696,6 +756,27 @@ export interface operations {
                 };
                 content: {
                     "text/csv": string;
+                };
+            };
+            default: components["responses"]["Refused"];
+        };
+    };
+    "list-filaments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The filaments. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Filaments"];
                 };
             };
             default: components["responses"]["Refused"];

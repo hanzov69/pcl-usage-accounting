@@ -106,9 +106,13 @@ type PricedLine struct {
 
 	// ID is the line's id in the ledger, zero for one not stored yet.
 	ID int64
-	// Brand and Name are the maker and the product a person said the
-	// filament was. A printer reports neither.
-	Brand, Name string
+	// Brand, Name and Color are the maker, the product line and the color
+	// of the filament, as the spool extension names them or as a person
+	// said. A printer reports none of them.
+	Brand, Name, Color string
+	// SpoolID is the spool the line was taken from, and SpoolSource the
+	// extension that said so, both empty for a line this module measured.
+	SpoolID, SpoolSource string
 
 	Priced        bool
 	RuleID        int64
@@ -167,10 +171,10 @@ func (s *Store) SettleJob(ctx context.Context, j Settlement) (bool, error) {
 
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO usage_lines (job_id, tool, material_type, material_uuid, mm, grams, source,
-				rule_id, micros_per_gram, cost_micros, currency)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+				rule_id, micros_per_gram, cost_micros, currency, brand, name, color, spool_id, spool_source)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 			j.JobID, l.Tool, l.Material, l.MaterialUUID, l.MM, l.Grams, string(l.Source),
-			rule, price, cost, l.Currency)
+			rule, price, cost, l.Currency, l.Brand, l.Name, l.Color, l.SpoolID, l.SpoolSource)
 		if err != nil {
 			return false, fmt.Errorf("record what print %s consumed: %w", j.JobID, err)
 		}
@@ -355,6 +359,10 @@ func (s *Store) AuthorizedBy(ctx context.Context, commandID string) (string, err
 type Rule struct {
 	pricing.Rule
 
+	// FilamentSource says where the filament a rule names by id is kept,
+	// such as spool-sync, and is empty for a rule written by hand.
+	FilamentSource string
+
 	CreatedAt time.Time
 	CreatedBy string
 	RetiredAt *time.Time
@@ -363,7 +371,8 @@ type Rule struct {
 // Rules answers the price book: the rules in force, and the retired ones too
 // when retired is true, newest first.
 func (s *Store) Rules(ctx context.Context, retired bool) ([]Rule, error) {
-	query := `SELECT id, material_uuid, brand, name, type, micros_per_gram, created_at, created_by, retired_at
+	query := `SELECT id, material_uuid, brand, name, color, type, filament_source, micros_per_gram,
+			created_at, created_by, retired_at
 		FROM price_rules`
 	if !retired {
 		query += ` WHERE retired_at IS NULL`
@@ -385,8 +394,8 @@ func (s *Store) Rules(ctx context.Context, retired bool) ([]Rule, error) {
 			retiredT sql.NullString
 		)
 
-		if err = rows.Scan(&r.ID, &r.MaterialUUID, &r.Brand, &r.Name, &r.Type, &r.MicrosPerGram,
-			&created, &r.CreatedBy, &retiredT); err != nil {
+		if err = rows.Scan(&r.ID, &r.MaterialUUID, &r.Brand, &r.Name, &r.Color, &r.Type, &r.FilamentSource,
+			&r.MicrosPerGram, &created, &r.CreatedBy, &retiredT); err != nil {
 			return nil, fmt.Errorf("read the price book: %w", err)
 		}
 
@@ -418,10 +427,12 @@ func (s *Store) Book(ctx context.Context) ([]pricing.Rule, error) {
 	return out, nil
 }
 
-// AddRule writes a rule into the price book, and retires any rule in force
-// that matches on exactly the same fields: a new price for PLA replaces the
-// old one and does not sit beside it.
-func (s *Store) AddRule(ctx context.Context, r pricing.Rule, by string) (Rule, error) {
+// AddRule writes a rule into the price book, and retires the rule in force
+// it replaces: the one for the same filament id when the rule names one, else
+// the one that matches on exactly the same names. A new price for PLA
+// replaces the old one and does not sit beside it. filamentSource says where
+// a filament named by id is kept, and is empty for a rule written by hand.
+func (s *Store) AddRule(ctx context.Context, r pricing.Rule, by string, filamentSource ...string) (Rule, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Rule{}, fmt.Errorf("add a price rule: %w", err)
@@ -431,21 +442,33 @@ func (s *Store) AddRule(ctx context.Context, r pricing.Rule, by string) (Rule, e
 
 	now := s.now()
 
-	_, err = tx.ExecContext(ctx, `
-		UPDATE price_rules SET retired_at = $5
-		WHERE retired_at IS NULL AND LOWER(material_uuid) = LOWER($1) AND LOWER(brand) = LOWER($2)
-			AND LOWER(name) = LOWER($3) AND LOWER(type) = LOWER($4)`,
-		r.MaterialUUID, r.Brand, r.Name, r.Type, at(now))
+	if r.MaterialUUID != "" {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE price_rules SET retired_at = $2
+			WHERE retired_at IS NULL AND LOWER(material_uuid) = LOWER($1)`, r.MaterialUUID, at(now))
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE price_rules SET retired_at = $5
+			WHERE retired_at IS NULL AND material_uuid = '' AND LOWER(brand) = LOWER($1)
+				AND LOWER(name) = LOWER($2) AND LOWER(color) = LOWER($3) AND LOWER(type) = LOWER($4)`,
+			r.Brand, r.Name, r.Color, r.Type, at(now))
+	}
+
 	if err != nil {
 		return Rule{}, fmt.Errorf("retire the rule this one replaces: %w", err)
 	}
 
 	out := Rule{Rule: r, CreatedAt: now, CreatedBy: by}
+	if len(filamentSource) > 0 {
+		out.FilamentSource = filamentSource[0]
+	}
 
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO price_rules (material_uuid, brand, name, type, micros_per_gram, created_at, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-		r.MaterialUUID, r.Brand, r.Name, r.Type, r.MicrosPerGram, at(now), by).Scan(&out.ID)
+		INSERT INTO price_rules (material_uuid, brand, name, color, type, filament_source, micros_per_gram,
+			created_at, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+		r.MaterialUUID, r.Brand, r.Name, r.Color, r.Type, out.FilamentSource, r.MicrosPerGram, at(now), by).
+		Scan(&out.ID)
 	if err != nil {
 		return Rule{}, fmt.Errorf("add a price rule: %w", err)
 	}
@@ -491,13 +514,13 @@ func (s *Store) PriceUnpriced(ctx context.Context, currency string) (int, error)
 	defer func() { _ = tx.Rollback() }()
 
 	type unpriced struct {
-		id                              int64
-		materialType, uuid, brand, name string
-		grams                           float64
+		id                                     int64
+		materialType, uuid, brand, name, color string
+		grams                                  float64
 	}
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, material_type, material_uuid, brand, name, grams FROM usage_lines WHERE micros_per_gram IS NULL`)
+		`SELECT id, material_type, material_uuid, brand, name, color, grams FROM usage_lines WHERE micros_per_gram IS NULL`)
 	if err != nil {
 		return 0, fmt.Errorf("read the unpriced lines: %w", err)
 	}
@@ -506,7 +529,7 @@ func (s *Store) PriceUnpriced(ctx context.Context, currency string) (int, error)
 
 	for rows.Next() {
 		var l unpriced
-		if err = rows.Scan(&l.id, &l.materialType, &l.uuid, &l.brand, &l.name, &l.grams); err != nil {
+		if err = rows.Scan(&l.id, &l.materialType, &l.uuid, &l.brand, &l.name, &l.color, &l.grams); err != nil {
 			_ = rows.Close()
 
 			return 0, fmt.Errorf("read the unpriced lines: %w", err)
@@ -523,7 +546,7 @@ func (s *Store) PriceUnpriced(ctx context.Context, currency string) (int, error)
 
 	for _, l := range lines {
 		rule, ok := pricing.Resolve(book, pricing.Material{
-			MaterialUUID: l.uuid, Type: l.materialType, Brand: l.brand, Name: l.name,
+			MaterialUUID: l.uuid, Type: l.materialType, Brand: l.brand, Name: l.name, Color: l.color,
 		})
 		if !ok {
 			continue
@@ -817,15 +840,21 @@ func placeholders(from, n int) string {
 	return b.String()
 }
 
+// Filament is what a person says the filament of a line was: a maker, a
+// product line and a color, and the filament's id where it has one. The zero
+// value puts the line back to what the printer reported.
+type Filament struct {
+	MaterialUUID, Brand, Name, Color string
+}
+
 // SetLineMaterial records which filament one line of a settled print
-// consumed, by its maker and product, and prices the line again by the rule
-// that now matches it, in the currency named. The line keeps no price when
-// no rule matches. The change is recorded with who made it. Empty names put
-// the line back to what the printer reported.
+// consumed and prices the line again by the rule that now matches it, in
+// the currency named. The line keeps no price when no rule matches. The
+// change is recorded with who made it.
 //
 // A print keeps the price it was given when it ended, except here: saying
 // what the filament was is a correction to the print, and its cost follows.
-func (s *Store) SetLineMaterial(ctx context.Context, jobID string, lineID int64, brand, name, by, currency string,
+func (s *Store) SetLineMaterial(ctx context.Context, jobID string, lineID int64, f Filament, by, currency string,
 ) error {
 	book, err := s.Book(ctx)
 	if err != nil {
@@ -855,13 +884,14 @@ func (s *Store) SetLineMaterial(ctx context.Context, jobID string, lineID int64,
 	}
 
 	var (
-		materialType, uuid, oldBrand, oldName string
-		grams                                 float64
+		materialType string
+		old          Filament
+		grams        float64
 	)
 
 	err = tx.QueryRowContext(ctx, `
-		SELECT material_type, material_uuid, brand, name, grams FROM usage_lines WHERE id = $1 AND job_id = $2`,
-		lineID, jobID).Scan(&materialType, &uuid, &oldBrand, &oldName, &grams)
+		SELECT material_type, material_uuid, brand, name, color, grams FROM usage_lines WHERE id = $1 AND job_id = $2`,
+		lineID, jobID).Scan(&materialType, &old.MaterialUUID, &old.Brand, &old.Name, &old.Color, &grams)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNoLine
 	}
@@ -873,23 +903,24 @@ func (s *Store) SetLineMaterial(ctx context.Context, jobID string, lineID int64,
 	var rule, price, cost any
 
 	if found, ok := pricing.Resolve(book, pricing.Material{
-		MaterialUUID: uuid, Type: materialType, Brand: brand, Name: name,
+		MaterialUUID: f.MaterialUUID, Type: materialType, Brand: f.Brand, Name: f.Name, Color: f.Color,
 	}); ok {
 		rule, price, cost = found.ID, found.MicrosPerGram, pricing.Cost(grams, found.MicrosPerGram)
 	}
 
 	_, err = tx.ExecContext(ctx, `
-		UPDATE usage_lines SET brand = $2, name = $3, rule_id = $4, micros_per_gram = $5, cost_micros = $6, currency = $7
-		WHERE id = $1`, lineID, brand, name, rule, price, cost, currency)
+		UPDATE usage_lines SET material_uuid = $2, brand = $3, name = $4, color = $5,
+			rule_id = $6, micros_per_gram = $7, cost_micros = $8, currency = $9
+		WHERE id = $1`, lineID, f.MaterialUUID, f.Brand, f.Name, f.Color, rule, price, cost, currency)
 	if err != nil {
 		return fmt.Errorf("set the filament of print %s: %w", jobID, err)
 	}
 
-	if oldBrand != brand || oldName != name {
+	if old != f {
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO adjustments (job_id, changed_at, actor, field, old_value, new_value, note)
 			VALUES ($1, $2, $3, 'material', $4, $5, '')`,
-			jobID, at(s.now()), by, product(oldBrand, oldName), product(brand, name))
+			jobID, at(s.now()), by, product(old), product(f))
 		if err != nil {
 			return fmt.Errorf("record the change to print %s: %w", jobID, err)
 		}
@@ -902,9 +933,34 @@ func (s *Store) SetLineMaterial(ctx context.Context, jobID string, lineID int64,
 	return nil
 }
 
-// product writes a maker and a product as one name.
-func product(brand, name string) string {
-	return strings.TrimSpace(brand + " " + name)
+// UnpricedTypes answers the material types of the lines no rule has priced,
+// in upper case, so an administrator can be told which type prices to write.
+func (s *Store) UnpricedTypes(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT UPPER(material_type) FROM usage_lines WHERE micros_per_gram IS NULL ORDER BY 1`)
+	if err != nil {
+		return nil, fmt.Errorf("read the unpriced material types: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var out []string
+
+	for rows.Next() {
+		var materialType string
+		if err = rows.Scan(&materialType); err != nil {
+			return nil, fmt.Errorf("read the unpriced material types: %w", err)
+		}
+
+		out = append(out, materialType)
+	}
+
+	return out, rows.Err()
+}
+
+// product writes a filament as one name: its maker, product line and color.
+func product(f Filament) string {
+	return strings.Join(strings.Fields(f.Brand+" "+f.Name+" "+f.Color), " ")
 }
 
 // StampGroups gives every settled print that has no group the group its

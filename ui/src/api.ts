@@ -13,6 +13,9 @@ export type Status = Schemas['Status'];
 export type SummaryRow = Schemas['SummaryRow'];
 export type Job = Schemas['Job'];
 export type Line = Schemas['Line'];
+export type HeldFilament = Schemas['HeldFilament'];
+/** Which filament a line consumed, as a person names it or as a price rule does. */
+export type FilamentChoice = Schemas['Filament'];
 export type Rule = Schemas['Rule'];
 export type Printer = Schemas['Printer'];
 export type Person = Schemas['Person'];
@@ -55,11 +58,10 @@ export const ledgerOn = (host: ModuleHost) => {
     },
     adjust: (id: string, body: Schemas['JobChange']) =>
       routes.adjustJob({ path: { id }, body }, signal),
-    setMaterial: (id: string, line: number, brand: string, name: string) =>
-      routes.setLineMaterial(
-        { path: { id, line }, body: { brand, name } },
-        signal,
-      ),
+    setMaterial: (id: string, line: number, filament: FilamentChoice) =>
+      routes.setLineMaterial({ path: { id, line }, body: filament }, signal),
+    /** The filaments the spool extension holds, and none where it is not installed. */
+    filaments: () => routes.listFilaments({}, signal),
     refreshGroups: () => routes.refreshGroups({}, signal),
     exportCsv: async (range: Range): Promise<Blob> =>
       (await routes.exportJobs({ query: range }, signal)).blob(),

@@ -36,6 +36,7 @@
 
   import {
     type Dimension,
+    type HeldFilament,
     type Job,
     type Line,
     ledgerOn,
@@ -76,7 +77,20 @@
   let fault = $state.raw<unknown>(undefined);
   let busy = $state(false);
 
-  let price = $state({ type: '', brand: '', name: '', perKg: '' });
+  /** A price being written: for a filament picked from the spool extension, or by name. */
+  const NO_PRICE = {
+    filament: '',
+    type: '',
+    brand: '',
+    name: '',
+    color: '',
+    perKg: '',
+  };
+  let price = $state({ ...NO_PRICE });
+  /** The filaments the spool extension holds, empty where it is not installed. */
+  let held = $state.raw<readonly HeldFilament[]>([]);
+  /** Where those filaments are kept, such as spool-sync. */
+  let heldIn = $state('');
 
   const currency = $derived(status?.currency ?? 'USD');
   /** Whether the person sees everybody's prints and may change them. */
@@ -131,7 +145,13 @@
       total = page.total;
       rules = book.rules;
     } else if (view === 'prices') {
-      rules = (await ledger.prices()).rules;
+      const [book, kept] = await Promise.all([
+        ledger.prices(),
+        ledger.filaments(),
+      ]);
+      rules = book.rules;
+      held = kept.filaments;
+      heldIn = kept.source;
     } else {
       printers = (await ledger.printers()).printers;
     }
@@ -182,15 +202,18 @@
     if (micros === undefined) return;
     await write(() =>
       ledger.addPrice({
+        // A filament picked from the spool extension is priced by its id,
+        // and its names are kept only to show what it was called.
+        material_uuid: price.filament,
+        filament_source: price.filament === '' ? '' : heldIn,
         type: price.type,
         brand: price.brand,
         name: price.name,
+        color: price.color,
         micros_per_kg: micros,
       }),
     );
-    if (fault === undefined) {
-      price = { type: '', brand: '', name: '', perKg: '' };
-    }
+    if (fault === undefined) price = { ...NO_PRICE };
   };
 
   const who = (key: string): string => {
@@ -213,57 +236,112 @@
     return row.key || t('usage-accounting.material.unknown');
   };
 
-  const ruleLabel = (rule: Rule): string =>
-    [rule.brand, rule.name, rule.type, rule.material_uuid]
-      .filter((part) => part)
-      .join(' · ') || t('usage-accounting.prices.default');
+  /** A color for a person to read: a name as written, and nothing for a #RRGGBB, which is drawn as a swatch. */
+  const colorName = (color: string | undefined): string =>
+    color === undefined || color.startsWith('#') ? '' : color;
 
-  /** The select value of a line as the printer reported it, with no product named. */
+  /** The #RRGGBB of a color that is one, to draw as a swatch, and empty for a name or for none. */
+  const swatchOf = (color: string | undefined): string =>
+    color?.startsWith('#') ? color : '';
+
+  /** A filament as one name: its maker, product line, color and material. */
+  const filamentLabel = (f: {
+    brand?: string | undefined;
+    name?: string | undefined;
+    color?: string | undefined;
+    type?: string | undefined;
+  }): string =>
+    [f.brand, f.name, colorName(f.color), f.type]
+      .filter((part) => part)
+      .join(' · ');
+
+  const ruleLabel = (rule: Rule): string =>
+    filamentLabel(rule) || t('usage-accounting.prices.default');
+
+  /** The select value of a line as the printer reported it, with no filament named. */
   const REPORTED = '-';
-  /** What separates the maker from the product in a select value. Neither holds one. */
-  const BETWEEN = '\u001f';
+  /** The select value for writing a price by name and not for a held filament. */
+  const BY_NAME = '-';
+
+  /** The rules that name a filament and not only a type, each a filament a line can be said to be. */
+  const named = (rule: Rule): boolean =>
+    (rule.material_uuid ?? '') !== '' ||
+    (rule.brand ?? '') !== '' ||
+    (rule.name ?? '') !== '' ||
+    (rule.color ?? '') !== '';
 
   /**
-   * The products a line's filament can be named as: the rules of the price
-   * book that name a maker or a product, for the line's material type or for
-   * any. The product the line already carries is always among them.
+   * The filaments a line can be said to be: the rules of the price book that
+   * name one, for the line's material type or for any.
    */
   const productsFor = (line: Line): { value: string; label: string }[] => {
     const type = line.material.toUpperCase();
-    const seen: Record<string, string> = {};
-    for (const rule of rules ?? []) {
-      const brand = rule.brand ?? '';
-      const name = rule.name ?? '';
-      const fits =
-        rule.type === undefined ||
-        rule.type === '' ||
-        type.startsWith(rule.type.toUpperCase());
-      if ((brand !== '' || name !== '') && fits) {
-        seen[`${brand}${BETWEEN}${name}`] = `${brand} ${name}`.trim();
-      }
-    }
-    const held = `${line.brand ?? ''}${BETWEEN}${line.name ?? ''}`;
-    if (held !== BETWEEN) {
-      seen[held] = `${line.brand ?? ''} ${line.name ?? ''}`.trim();
-    }
 
     return [
       { value: REPORTED, label: t('usage-accounting.prints.asReported') },
-      ...Object.entries(seen).map(([value, label]) => ({ value, label })),
+      ...(rules ?? [])
+        .filter(
+          (rule) =>
+            named(rule) &&
+            (rule.type === undefined ||
+              rule.type === '' ||
+              type.startsWith(rule.type.toUpperCase())),
+        )
+        .map((rule) => ({ value: String(rule.id), label: ruleLabel(rule) })),
     ];
   };
 
-  const productOf = (line: Line): string =>
-    (line.brand ?? '') === '' && (line.name ?? '') === ''
-      ? REPORTED
-      : `${line.brand ?? ''}${BETWEEN}${line.name ?? ''}`;
+  /** The rule a line already reads as, by its filament's id or by its names. */
+  const productOf = (line: Line): string => {
+    const same = (a: string | undefined, b: string | undefined): boolean =>
+      (a ?? '').toLowerCase() === (b ?? '').toLowerCase();
+    const found = (rules ?? []).find((rule) =>
+      (rule.material_uuid ?? '') !== ''
+        ? same(rule.material_uuid, line.material_uuid)
+        : named(rule) &&
+          same(rule.brand, line.brand) &&
+          same(rule.name, line.name) &&
+          same(rule.color, line.color),
+    );
+
+    return found ? String(found.id) : REPORTED;
+  };
 
   const nameFilament = (job: Job, line: Line, value: string): Promise<void> => {
-    const [brand = '', name = ''] =
-      value === REPORTED ? [] : value.split(BETWEEN);
+    const rule = (rules ?? []).find((each) => String(each.id) === value);
 
-    return write(() => ledger.setMaterial(job.job_id, line.id, brand, name));
+    return write(() =>
+      ledger.setMaterial(job.job_id, line.id, {
+        material_uuid: rule?.material_uuid ?? '',
+        brand: rule?.brand ?? '',
+        name: rule?.name ?? '',
+        color: rule?.color ?? '',
+      }),
+    );
   };
+
+  /** Fills the price being written from a filament of the spool extension, or clears it for writing by name. */
+  const pickFilament = (uuid: string): void => {
+    const filament = held.find((each) => each.uuid === uuid);
+    price = filament
+      ? {
+          filament: filament.uuid,
+          type: filament.type,
+          brand: filament.brand,
+          name: filament.name,
+          color: filament.color,
+          perKg: price.perKg,
+        }
+      : { ...NO_PRICE, perKg: price.perKg };
+  };
+
+  const heldItems = $derived([
+    { value: BY_NAME, label: t('usage-accounting.prices.byName') },
+    ...held.map((filament) => ({
+      value: filament.uuid,
+      label: filamentLabel(filament),
+    })),
+  ]);
 
   const sourceOf = (job: Job): string =>
     t(`usage-accounting.source.${job.lines[0]?.source ?? 'none'}`);
@@ -356,6 +434,18 @@
           disabled={busy}
           onclick={() => void write(() => ledger.applyPrices())}
           >{t('usage-accounting.setup.apply')}</Button
+        >
+      </Banner>
+    {/if}
+    {#if status.unpriced_types.length > 0}
+      <Banner tone="warning">
+        {t('usage-accounting.setup.missingTypes', {
+          types: status.unpriced_types
+            .map((type) => type || t('usage-accounting.material.unknown'))
+            .join(', '),
+        })}
+        <Button variant="link" onclick={() => (view = 'prices')}
+          >{t('usage-accounting.setup.addTypePrice')}</Button
         >
       </Banner>
     {/if}
@@ -572,11 +662,25 @@
                     {#each job.lines as line (line.id)}
                       {@const products = productsFor(line)}
                       <div class="flex items-center gap-2">
+                        {#if swatchOf(line.color) !== ''}
+                          <span
+                            class="size-3 shrink-0 rounded-full border border-black/10"
+                            style={`background:${swatchOf(line.color)}`}
+                            aria-hidden="true"
+                          ></span>
+                        {/if}
                         <span
-                          >{line.material ||
-                            t('usage-accounting.material.unknown')}</span
+                          >{filamentLabel({
+                            brand: line.brand,
+                            name: line.name,
+                            color: line.color,
+                            type: line.material,
+                          }) || t('usage-accounting.material.unknown')}</span
                         >
-                        {#if job.ended && admin && products.length > 1}
+                        <!-- A line the spool extension counted already says
+                             which filament it was. Only a line this module
+                             measured can be said to be another. -->
+                        {#if job.ended && admin && (line.spool_source ?? '') === '' && products.length > 1}
                           <Select
                             value={productOf(line)}
                             onValueChange={(next: string) =>
@@ -701,9 +805,31 @@
           class="flex flex-wrap items-center gap-2"
           onsubmit={(event) => void addPrice(event)}
         >
+          {#if held.length > 0}
+            <Select
+              value={price.filament === '' ? BY_NAME : price.filament}
+              onValueChange={(next: string) =>
+                pickFilament(next === BY_NAME ? '' : next)}
+              items={heldItems}
+              disabled={busy}
+            >
+              <SelectTrigger
+                aria-label={t('usage-accounting.prices.pick')}
+                class="w-fit"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent aria-label={t('usage-accounting.prices.pick')}>
+                {#each heldItems as item (item.value)}
+                  <SelectItem value={item.value}>{item.label}</SelectItem>
+                {/each}
+              </SelectContent>
+            </Select>
+          {/if}
           <Input
             name="type"
             autocomplete="off"
+            disabled={price.filament !== ''}
             class="w-56"
             aria-label={t('usage-accounting.prices.type')}
             placeholder={t('usage-accounting.prices.type')}
@@ -713,6 +839,7 @@
           <Input
             name="brand"
             autocomplete="off"
+            disabled={price.filament !== ''}
             class="w-40"
             aria-label={t('usage-accounting.prices.brand')}
             placeholder={t('usage-accounting.prices.brand')}
@@ -722,11 +849,22 @@
           <Input
             name="name"
             autocomplete="off"
+            disabled={price.filament !== ''}
             class="w-48"
             aria-label={t('usage-accounting.prices.name')}
             placeholder={t('usage-accounting.prices.name')}
             value={price.name}
             oninput={(e: Event) => (price.name = typed(e))}
+          />
+          <Input
+            name="color"
+            autocomplete="off"
+            disabled={price.filament !== ''}
+            class="w-36"
+            aria-label={t('usage-accounting.prices.color')}
+            placeholder={t('usage-accounting.prices.color')}
+            value={colorName(price.color)}
+            oninput={(e: Event) => (price.color = typed(e))}
           />
           <Input
             name="per-kg"
@@ -766,7 +904,23 @@
             <TableBody>
               {#each rules as rule (rule.id)}
                 <TableRow>
-                  <TableCell>{ruleLabel(rule)}</TableCell>
+                  <TableCell>
+                    <span class="flex items-center gap-2">
+                      {#if swatchOf(rule.color) !== ''}
+                        <span
+                          class="size-3 shrink-0 rounded-full border border-black/10"
+                          style={`background:${swatchOf(rule.color)}`}
+                          aria-hidden="true"
+                        ></span>
+                      {/if}
+                      {ruleLabel(rule)}
+                      {#if rule.filament_source}
+                        <Badge variant="secondary"
+                          >{t('usage-accounting.prices.linked')}</Badge
+                        >
+                      {/if}
+                    </span>
+                  </TableCell>
                   <TableCell class="text-end"
                     >{money(rule.micros_per_kg, currency)}</TableCell
                   >

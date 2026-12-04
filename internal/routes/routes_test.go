@@ -23,6 +23,7 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
 	"github.com/hanzov69/pcl-usage-accounting/internal/routes"
+	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
 	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
 )
 
@@ -455,7 +456,7 @@ func TestAPrintsFilamentIsNamedThroughTheRoute(t *testing.T) {
 	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
 		h, store := served(t, db, nil)
 
-		if _, err := store.AddRule(context.Background(), pricing.Rule{Type: "PETG", Brand: "Polymaker", Name: "White", MicrosPerGram: 15_730}, ""); err != nil {
+		if _, err := store.AddRule(context.Background(), pricing.Rule{Type: "PETG", Brand: "Polymaker", Color: "White", MicrosPerGram: 15_730}, ""); err != nil {
 			t.Fatal(err)
 		}
 
@@ -468,13 +469,13 @@ func TestAPrintsFilamentIsNamedThroughTheRoute(t *testing.T) {
 			Lines      []struct {
 				ID     int64  `json:"id"`
 				Brand  string `json:"brand"`
-				Name   string `json:"name"`
+				Color  string `json:"color"`
 				Priced bool   `json:"priced"`
 			} `json:"lines"`
 		}
 
-		rec := call(t, h, http.MethodPut, "/jobs/a/lines/"+petg+"/material", `{"brand":" Polymaker ","name":"White"}`, &named)
-		if rec.Code != http.StatusOK || named.Unpriced || named.Lines[1].Brand != "Polymaker" || !named.Lines[1].Priced ||
+		rec := call(t, h, http.MethodPut, "/jobs/a/lines/"+petg+"/material", `{"brand":" Polymaker ","color":"White"}`, &named)
+		if rec.Code != http.StatusOK || named.Unpriced || named.Lines[1].Brand != "Polymaker" || named.Lines[1].Color != "White" || !named.Lines[1].Priced ||
 			named.CostMicros != 2_500_000+pricing.Cost(9.5, 15_730) {
 			t.Fatalf("naming the filament answered %d, %+v", rec.Code, named)
 		}
@@ -668,6 +669,73 @@ func TestAPersonSeesTheirOwnPrintsAndAnAdministratorSeesAll(t *testing.T) {
 		rows, err := csv.NewReader(as(t, h, "user:ana", "/export", nil).Body).ReadAll()
 		if err != nil || len(rows) != 3 {
 			t.Errorf("ana's export has %d rows, %v; want the heading and her two lines", len(rows), err)
+		}
+	})
+}
+
+// held is the spool extension's filaments.
+type held struct{ there bool }
+
+func (h held) Filaments(context.Context) ([]spools.Filament, bool) {
+	if !h.there {
+		return nil, false
+	}
+
+	return []spools.Filament{{UUID: "f-1", Brand: "Polymaker", Name: "PETG", Type: "PETG", ColorRGBA: "#F8FAF8"}}, true
+}
+
+func TestAPriceIsWrittenForAFilamentTheSpoolExtensionHolds(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		plain, store := served(t, db, nil)
+
+		var listing struct {
+			Available bool   `json:"available"`
+			Source    string `json:"source"`
+			Filaments []struct {
+				UUID  string `json:"uuid"`
+				Color string `json:"color"`
+			} `json:"filaments"`
+		}
+
+		// Without the spool extension there is nothing to pick from.
+		call(t, plain, http.MethodGet, "/filaments", "", &listing)
+
+		if listing.Available || len(listing.Filaments) != 0 {
+			t.Fatalf("without the extension the filaments read %+v", listing)
+		}
+
+		h := routes.New(store, fleet{}, nil, func() follow.Settings { return follow.Settings{Currency: "EUR"} }, nil, nil,
+			slog.New(slog.NewTextHandler(io.Discard, nil))).WithFilaments(held{there: true})
+
+		call(t, h, http.MethodGet, "/filaments", "", &listing)
+
+		if !listing.Available || listing.Source != "spool-sync" || len(listing.Filaments) != 1 || listing.Filaments[0].Color != "#F8FAF8" {
+			t.Fatalf("the filaments read %+v", listing)
+		}
+
+		var rule struct {
+			MaterialUUID   string `json:"material_uuid"`
+			Color          string `json:"color"`
+			FilamentSource string `json:"filament_source"`
+			MicrosPerGram  int64  `json:"micros_per_gram"`
+		}
+
+		rec := call(t, h, http.MethodPost, "/prices",
+			`{"material_uuid":"f-1","brand":"Polymaker","name":"PETG","color":"#F8FAF8","type":"petg","filament_source":"spool-sync","micros_per_kg":15730000}`, &rule)
+		if rec.Code != http.StatusCreated || rule.MaterialUUID != "f-1" || rule.Color != "#F8FAF8" ||
+			rule.FilamentSource != "spool-sync" || rule.MicrosPerGram != 15_730 {
+			t.Fatalf("the rule answered %d, %+v", rec.Code, rule)
+		}
+
+		// The PETG line of print a has no price: its type is what to write one for.
+		var status struct {
+			UnpricedTypes []string `json:"unpriced_types"`
+		}
+
+		call(t, h, http.MethodGet, "/status", "", &status)
+
+		if len(status.UnpricedTypes) != 1 || status.UnpricedTypes[0] != "PETG" {
+			t.Errorf("the unpriced types read %v", status.UnpricedTypes)
 		}
 	})
 }

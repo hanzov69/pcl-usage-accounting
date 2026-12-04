@@ -11,6 +11,7 @@ export const operationTable = {
   "apply-prices": { id: "apply-prices", method: "POST", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/prices/apply", response: "json", anonymous: false },
   "claim-print": { id: "claim-print", method: "PUT", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/claims", body: "application/json", response: "json", anonymous: false },
   "export-jobs": { id: "export-jobs", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/export", response: "raw", anonymous: false },
+  "list-filaments": { id: "list-filaments", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/filaments", response: "json", anonymous: false },
   "list-jobs": { id: "list-jobs", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/jobs", response: "json", anonymous: false },
   "list-people": { id: "list-people", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/people", response: "json", anonymous: false },
   "list-prices": { id: "list-prices", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/prices", response: "json", anonymous: false },
@@ -84,6 +85,16 @@ export interface Operations {
     },
     signal?: AbortSignal,
   ): Promise<Response>;
+
+  /**
+   * GET /api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/filaments
+   *
+   * The filaments a price can be written for
+   */
+  listFilaments(
+    request?: Record<string, never>,
+    signal?: AbortSignal,
+  ): Promise<operations["list-filaments"]["responses"][200]["content"]["application/json"]>;
 
   /**
    * GET /api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/jobs
@@ -220,6 +231,7 @@ export function bindOperations(transport: Transport): Operations {
     applyPrices: (request = {}, signal) => transport.call(operationTable["apply-prices"], request, signal),
     claimPrint: (request, signal) => transport.call(operationTable["claim-print"], request, signal),
     exportJobs: (request = {}, signal) => transport.call(operationTable["export-jobs"], request, signal),
+    listFilaments: (request = {}, signal) => transport.call(operationTable["list-filaments"], request, signal),
     listJobs: (request = {}, signal) => transport.call(operationTable["list-jobs"], request, signal),
     listPeople: (request = {}, signal) => transport.call(operationTable["list-people"], request, signal),
     listPrices: (request = {}, signal) => transport.call(operationTable["list-prices"], request, signal),

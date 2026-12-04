@@ -21,11 +21,16 @@ const MicrosPerUnit = 1_000_000
 // field set is the default price.
 type Rule struct {
 	ID int64
-	// MaterialUUID is one exact material of the OpenPrintTag catalogue.
+	// MaterialUUID is one exact filament by its id: the id the spool
+	// extension gives the filament, which for a catalogue filament is its
+	// OpenPrintTag material id. A rule that names one matches by it alone,
+	// so renaming the filament where it is kept does not lose its price.
 	MaterialUUID string
-	// Brand and Name narrow to a maker and a product line.
+	// Brand, Name and Color narrow to a maker, a product line and a color,
+	// as the spool extension names them: Polymaker, PETG, White.
 	Brand string
 	Name  string
+	Color string
 	// Type is the material type, such as PLA.
 	Type string
 	// MicrosPerGram is the price of one gram.
@@ -37,16 +42,19 @@ type Material struct {
 	MaterialUUID string
 	Brand        string
 	Name         string
+	Color        string
 	Type         string
 }
 
-// The weight of each field in a rule's specificity. An exact material beats
-// any combination of the others, a product name beats a brand, and a brand
-// beats a type alone.
+// The weight of each field in a rule's specificity. An exact filament beats
+// any combination of the others. Among the names, a rule that sets more of
+// them is the more specific, and a color outweighs a product line, which
+// outweighs a brand, which outweighs a type alone.
 const (
 	weightType = 1 << iota
 	weightBrand
 	weightName
+	weightColor
 	weightUUID
 )
 
@@ -77,11 +85,22 @@ func match(r Rule, m Material) (int, bool) {
 	score := 0
 
 	if r.MaterialUUID != "" {
+		// The id says which filament this is. The names on such a rule are
+		// what the filament was called when the rule was written, kept to
+		// show a person, and take no part in the match.
 		if !strings.EqualFold(r.MaterialUUID, m.MaterialUUID) {
 			return 0, false
 		}
 
-		score += weightUUID
+		return weightUUID, true
+	}
+
+	if r.Color != "" {
+		if !same(r.Color, m.Color) {
+			return 0, false
+		}
+
+		score += weightColor
 	}
 
 	if r.Name != "" {

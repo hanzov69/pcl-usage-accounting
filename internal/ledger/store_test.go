@@ -223,7 +223,7 @@ func TestThePriceBook(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		tungsten, err := s.AddRule(ctx, pricing.Rule{Type: "PETG", Brand: "Prusament", Name: "Tungsten", MicrosPerGram: 400_000}, "user:admin")
+		tungsten, err := s.AddRule(ctx, pricing.Rule{Type: "PETG", Brand: "Prusament", Color: "Tungsten", MicrosPerGram: 400_000}, "user:admin")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -508,7 +508,15 @@ func TestAPrintsFilamentIsNamedAfterwardsAndPricedAgain(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		white, err := s.AddRule(ctx, pricing.Rule{Type: "PETG", Brand: "Polymaker", Name: "White", MicrosPerGram: 15_730}, "")
+		white, err := s.AddRule(ctx, pricing.Rule{Type: "PETG", Brand: "Polymaker", Color: "White", MicrosPerGram: 15_730}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// A filament the spool extension holds, priced by its id.
+		linked, err := s.AddRule(ctx, pricing.Rule{
+			MaterialUUID: "f-1", Type: "PETG", Brand: "Polymaker", Name: "PETG", Color: "Teal", MicrosPerGram: 30_000,
+		}, "", "spool-sync")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -526,12 +534,12 @@ func TestAPrintsFilamentIsNamedAfterwardsAndPricedAgain(t *testing.T) {
 			t.Fatal("the line has no id")
 		}
 
-		if err = s.SetLineMaterial(ctx, "a", id, "polymaker", "white", "user:admin", "USD"); err != nil {
+		if err = s.SetLineMaterial(ctx, "a", id, ledger.Filament{Brand: "polymaker", Color: "white"}, "user:admin", "USD"); err != nil {
 			t.Fatal(err)
 		}
 
 		job, _ = s.Job(ctx, "a")
-		if l := job.Lines[0]; l.Brand != "polymaker" || l.Name != "white" || l.RuleID != white.ID || l.CostMicros != 1_573_000 {
+		if l := job.Lines[0]; l.Brand != "polymaker" || l.Color != "white" || l.RuleID != white.ID || l.CostMicros != 1_573_000 {
 			t.Errorf("the named line reads %+v", l)
 		}
 
@@ -540,29 +548,56 @@ func TestAPrintsFilamentIsNamedAfterwardsAndPricedAgain(t *testing.T) {
 			t.Errorf("the history reads %+v", history)
 		}
 
+		// Named by the filament's id, whatever it is called now.
+		if err = s.SetLineMaterial(ctx, "a", id, ledger.Filament{MaterialUUID: "F-1", Brand: "Polymaker", Name: "Renamed"}, "user:admin", "USD"); err != nil {
+			t.Fatal(err)
+		}
+
+		job, _ = s.Job(ctx, "a")
+		if l := job.Lines[0]; l.RuleID != linked.ID || l.MaterialUUID != "F-1" || l.CostMicros != 3_000_000 {
+			t.Errorf("the line named by id reads %+v", l)
+		}
+
 		// A product no rule knows falls back to the price of its type, and
 		// clearing the names puts the line back to what the printer reported.
-		for _, names := range [][2]string{{"Acme", "Glitter"}, {"", ""}} {
-			if err = s.SetLineMaterial(ctx, "a", id, names[0], names[1], "user:admin", "USD"); err != nil {
+		for _, f := range []ledger.Filament{{Brand: "Acme", Color: "Glitter"}, {}} {
+			if err = s.SetLineMaterial(ctx, "a", id, f, "user:admin", "USD"); err != nil {
 				t.Fatal(err)
 			}
 
 			job, _ = s.Job(ctx, "a")
 			if l := job.Lines[0]; l.RuleID != plain.ID || l.CostMicros != 2_000_000 {
-				t.Errorf("as %q the line reads %+v", names, l)
+				t.Errorf("as %+v the line reads %+v", f, l)
 			}
 		}
 
-		if err = s.SetLineMaterial(ctx, "a", 9999, "x", "y", "", "USD"); !errors.Is(err, ledger.ErrNoLine) {
+		if err = s.SetLineMaterial(ctx, "a", 9999, ledger.Filament{Brand: "x"}, "", "USD"); !errors.Is(err, ledger.ErrNoLine) {
 			t.Errorf("a missing line answered %v", err)
 		}
 
-		if err = s.SetLineMaterial(ctx, "nope", id, "x", "y", "", "USD"); !errors.Is(err, ledger.ErrNoJob) {
+		if err = s.SetLineMaterial(ctx, "nope", id, ledger.Filament{Brand: "x"}, "", "USD"); !errors.Is(err, ledger.ErrNoJob) {
 			t.Errorf("a missing print answered %v", err)
 		}
 
-		if err = s.SetLineMaterial(ctx, "open", id, "x", "y", "", "USD"); !errors.Is(err, ledger.ErrNotSettled) {
+		if err = s.SetLineMaterial(ctx, "open", id, ledger.Filament{Brand: "x"}, "", "USD"); !errors.Is(err, ledger.ErrNotSettled) {
 			t.Errorf("a print on the bed answered %v", err)
+		}
+
+		// A new price for the same filament id replaces the old rule, even
+		// under another name.
+		if _, err = s.AddRule(ctx, pricing.Rule{MaterialUUID: "f-1", Brand: "Polymaker", Name: "Renamed", MicrosPerGram: 31_000}, "", "spool-sync"); err != nil {
+			t.Fatal(err)
+		}
+
+		book, _ := s.Book(ctx)
+		if len(book) != 3 {
+			t.Errorf("the book in force holds %d rules, want the three", len(book))
+		}
+
+		settle(t, s, ledger.Settlement{Start: start("u", "p1", time.Hour), Lines: []ledger.PricedLine{line("0", "asa", 5, 0), line("1", "ASA", 5, 0), line("2", "PP", 1, 0)}})
+
+		if types, typesErr := s.UnpricedTypes(ctx); typesErr != nil || len(types) != 2 || types[0] != "ASA" || types[1] != "PP" {
+			t.Errorf("the unpriced types read %v, %v", types, typesErr)
 		}
 	})
 }

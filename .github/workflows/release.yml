@@ -13,7 +13,7 @@ jobs:
     with:
       path: .
       bundle-command: make ui-build
-      core-ref: v0.1.0-beta.2 # Prusa Connect into .core/, until the SDK is published
+      core-ref: v0.1.0-beta.3 # Prusa Connect into .core/, until the SDK is published
     # The environment `release` holds PRUSA_CONNECT_EXTENSION_SIGNING_KEY. Pass it
     # by name: `secrets: inherit` does not reach the builder, which lives in
     # another organisation (prusa3d).

@@ -12,6 +12,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
 	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
 )
 
@@ -52,6 +54,16 @@ type Devices interface {
 type Files interface {
 	Stat(ctx context.Context, params storageapi.StatParams) (storageapi.FileInfo, error)
 }
+
+// Spools asks the spool extension what a print took off each spool, as
+// spools.Client does.
+type Spools interface {
+	Usage(ctx context.Context, jobID string) ([]spools.Use, bool)
+}
+
+// spoolWait is how long the spool extension is given to finish counting a
+// print it has answered nothing for yet, before it is asked once more.
+const spoolWait = 2 * time.Second
 
 // Subscribe opens the host's event stream, as busapi.Subscribe does on the
 // session.
@@ -90,8 +102,11 @@ type Follower struct {
 	settings  func() Settings
 	groups    groups.Lookup
 	files     Files
-	notify    func(context.Context, Recorded)
-	log       *slog.Logger
+	spools    Spools
+	// pause waits between the two questions put to the spool extension.
+	pause  func(context.Context)
+	notify func(context.Context, Recorded)
+	log    *slog.Logger
 
 	mu       sync.Mutex
 	printers map[string]deviceapi.Device
@@ -107,6 +122,15 @@ type Follower struct {
 func New(devices Devices, subscribe Subscribe, store *ledger.Store, settings func() Settings,
 	groupOf groups.Lookup, files Files, notify func(context.Context, Recorded), log *slog.Logger,
 ) *Follower {
+	return NewWithSpools(devices, subscribe, store, settings, groupOf, files, nil, notify, log)
+}
+
+// NewWithSpools is New with the spool extension, which says what a print
+// took off each spool. A print it counted is entered from its figures, and
+// any other from what this module measured. spoolsOf may be nil.
+func NewWithSpools(devices Devices, subscribe Subscribe, store *ledger.Store, settings func() Settings,
+	groupOf groups.Lookup, files Files, spoolsOf Spools, notify func(context.Context, Recorded), log *slog.Logger,
+) *Follower {
 	if notify == nil {
 		notify = func(context.Context, Recorded) {}
 	}
@@ -117,6 +141,13 @@ func New(devices Devices, subscribe Subscribe, store *ledger.Store, settings fun
 
 	return &Follower{
 		devices: devices, subscribe: subscribe, store: store, settings: settings, groups: groupOf, files: files,
+		spools: spoolsOf,
+		pause: func(ctx context.Context) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(spoolWait):
+			}
+		},
 		notify:   notify,
 		log:      log,
 		printers: map[string]deviceapi.Device{},
@@ -665,17 +696,19 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 
 	var lines []ledger.PricedLine
 
-	for _, l := range usage.Resolve(print) {
-		priced := ledger.PricedLine{Line: l}
-
-		if rule, ok := pricing.Resolve(book, pricing.Material{MaterialUUID: l.MaterialUUID, Type: l.Material}); ok {
+	for _, priced := range f.linesOf(ctx, data.JobID, usage.Resolve(print)) {
+		rule, ok := pricing.Resolve(book, pricing.Material{
+			MaterialUUID: priced.MaterialUUID, Type: priced.Material,
+			Brand: priced.Brand, Name: priced.Name, Color: priced.Color,
+		})
+		if ok {
 			priced.Priced, priced.RuleID, priced.MicrosPerGram = true, rule.ID, rule.MicrosPerGram
-			priced.CostMicros, priced.Currency = pricing.Cost(l.Grams, rule.MicrosPerGram), settings.Currency
+			priced.CostMicros, priced.Currency = pricing.Cost(priced.Grams, rule.MicrosPerGram), settings.Currency
 		} else {
 			recorded.Unpriced = true
 		}
 
-		recorded.Grams += l.Grams
+		recorded.Grams += priced.Grams
 		recorded.CostMicros += priced.CostMicros
 		lines = append(lines, priced)
 	}
@@ -742,6 +775,63 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	f.notify(ctx, recorded)
 
 	return nil
+}
+
+// SetPause replaces the wait between the two questions put to the spool
+// extension, for a test that should not sleep.
+func (f *Follower) SetPause(pause func(context.Context)) { f.pause = pause }
+
+// linesOf answers the lines a print is entered with. Where the spool
+// extension counted what a tool took off a spool, the line is its: the
+// weight, the spool and the filament the spool is of, all copied here so the
+// line reads the same after the spool or the extension is gone. A tool it
+// counted nothing for keeps the line this module measured.
+func (f *Follower) linesOf(ctx context.Context, jobID string, measured []usage.Line) []ledger.PricedLine {
+	var uses []spools.Use
+
+	if f.spools != nil {
+		var asked bool
+
+		// It may still be counting a print that has only just ended, so an
+		// empty answer is asked for once more after a moment.
+		if uses, asked = f.spools.Usage(ctx, jobID); asked && len(uses) == 0 {
+			f.pause(ctx)
+
+			uses, _ = f.spools.Usage(ctx, jobID)
+		}
+	}
+
+	byTool := map[string]usage.Line{}
+	for _, l := range measured {
+		byTool[l.Tool] = l
+	}
+
+	counted := map[string]bool{}
+	lines := make([]ledger.PricedLine, 0, len(measured)+len(uses))
+
+	for _, u := range uses {
+		counted[u.Tool] = true
+
+		lines = append(lines, ledger.PricedLine{
+			Line: usage.Line{
+				Tool: u.Tool, Material: u.Material, MaterialUUID: u.MaterialUUID,
+				// The extension counts grams. The millimetres are this
+				// module's own reading of the same tool, where it has one.
+				MM: byTool[u.Tool].MM, Grams: u.Grams, Source: usage.SourceSpoolSync,
+			},
+			Brand: u.Brand, Name: u.Name, Color: u.ColorRGBA, SpoolID: u.SpoolID, SpoolSource: spools.Source,
+		})
+	}
+
+	for _, l := range measured {
+		if !counted[l.Tool] {
+			lines = append(lines, ledger.PricedLine{Line: l})
+		}
+	}
+
+	slices.SortStableFunc(lines, func(a, b ledger.PricedLine) int { return strings.Compare(a.Tool, b.Tool) })
+
+	return lines
 }
 
 // printer answers a printer as last read, reading it from the host when the

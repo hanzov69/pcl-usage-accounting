@@ -22,6 +22,7 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
 	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
 )
 
@@ -492,6 +493,116 @@ func TestAPrintNoPrinterMeasuredIsEnteredFromTheSlicersFigures(t *testing.T) {
 
 		if none, _ := store.Job(context.Background(), "j3"); len(none.Lines) != 0 {
 			t.Errorf("the print of a file nobody could read reads %+v", none.Lines)
+		}
+	})
+}
+
+// counted is the spool extension: what it counted for each print, and how
+// many times it was asked.
+type counted struct {
+	uses  map[string][]spools.Use
+	late  map[string]bool
+	asked map[string]int
+}
+
+func (c *counted) Usage(_ context.Context, jobID string) ([]spools.Use, bool) {
+	c.asked[jobID]++
+
+	// A print it is still counting answers nothing the first time.
+	if c.late[jobID] && c.asked[jobID] == 1 {
+		return nil, true
+	}
+
+	return c.uses[jobID], true
+}
+
+func TestAPrintTheSpoolExtensionCountedIsEnteredFromItsFigures(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+
+		byID, err := store.AddRule(ctx, pricing.Rule{MaterialUUID: "f-1", Brand: "Polymaker", Name: "PETG", MicrosPerGram: 15_730}, "", spools.Source)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		byType, err := store.AddRule(ctx, pricing.Rule{Type: "PLA", MicrosPerGram: 20_000}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		devices := &fleet{devices: map[string]deviceapi.Device{
+			"p1": printer("p1", func(s map[string]json.RawMessage) {
+				for _, id := range []string{"0", "1"} {
+					tool(s, id, connectorapi.MaterialAbbreviation, "PLA")
+					tool(s, id, connectorapi.OdometerE, 0.0)
+					tool(s, id, connectorapi.OdometerID, 1)
+				}
+			}),
+		}}
+
+		extension := &counted{
+			uses: map[string][]spools.Use{"j1": {{
+				Tool: "0", SpoolID: "s-1", Name: "PETG", Brand: "Polymaker", Material: "PETG",
+				ColorRGBA: "#F8FAF8", Grams: 10, MaterialUUID: "f-1",
+			}}},
+			late:  map[string]bool{"j1": true},
+			asked: map[string]int{},
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		windows := []busapi.Window{
+			{Events: []json.RawMessage{envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", Started: begun})}},
+			{Telemetry: []json.RawMessage{
+				sample("p1", "0", connectorapi.OdometerE, 3000.0), sample("p1", "1", connectorapi.OdometerE, 500.0),
+			}},
+			{Events: []json.RawMessage{envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+				JobID: "j1", Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+			})}},
+		}
+
+		follower := follow.NewWithSpools(devices,
+			func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+				defer cancel()
+
+				for _, w := range windows {
+					if windowErr := onWindow(w); windowErr != nil {
+						t.Errorf("a window was refused: %v", windowErr)
+					}
+				}
+
+				return nil
+			},
+			store, func() follow.Settings { return follow.Settings{Currency: "USD", Policy: charge.PolicyChargeUser} },
+			nil, nil, extension, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		follower.SetPause(func(context.Context) {})
+		follower.Run(runCtx)
+
+		job, err := store.Job(ctx, "j1")
+		if err != nil || len(job.Lines) != 2 {
+			t.Fatalf("the print reads %+v, %v", job.Lines, err)
+		}
+
+		// The tool the extension counted: its weight, its spool and its
+		// filament, priced by the filament's id, with this module's own
+		// length beside it.
+		spool := job.Lines[0]
+		if spool.Tool != "0" || spool.Source != usage.SourceSpoolSync || spool.Grams != 10 || spool.MM != 3000 ||
+			spool.Brand != "Polymaker" || spool.Name != "PETG" || spool.Color != "#F8FAF8" || spool.Material != "PETG" ||
+			spool.SpoolID != "s-1" || spool.SpoolSource != spools.Source || spool.MaterialUUID != "f-1" ||
+			spool.RuleID != byID.ID || spool.CostMicros != 157_300 {
+			t.Errorf("the spool's line reads %+v", spool)
+		}
+
+		// The tool it counted nothing for keeps what this module measured.
+		own := job.Lines[1]
+		if own.Tool != "1" || own.Source != usage.SourceOdometer || own.MM != 500 || own.SpoolID != "" ||
+			own.RuleID != byType.ID {
+			t.Errorf("the other line reads %+v", own)
+		}
+
+		if extension.asked["j1"] != 2 {
+			t.Errorf("the extension was asked %d times, want twice for a print it was still counting", extension.asked["j1"])
 		}
 	})
 }

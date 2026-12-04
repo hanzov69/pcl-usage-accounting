@@ -218,8 +218,8 @@ func (s *Store) fillLines(ctx context.Context, jobs []Job) error {
 
 	//nolint:gosec // the placeholders are only $n.
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, job_id, tool, material_type, material_uuid, brand, name, mm, grams, source,
-			rule_id, micros_per_gram, cost_micros, currency
+		SELECT id, job_id, tool, material_type, material_uuid, brand, name, color, spool_id, spool_source,
+			mm, grams, source, rule_id, micros_per_gram, cost_micros, currency
 		FROM usage_lines WHERE job_id IN (`+placeholders(1, len(args))+`) ORDER BY job_id, tool, id`, args...)
 	if err != nil {
 		return fmt.Errorf("read what the prints consumed: %w", err)
@@ -234,7 +234,8 @@ func (s *Store) fillLines(ctx context.Context, jobs []Job) error {
 			rule, price, cost sql.NullInt64
 		)
 
-		if err = rows.Scan(&l.ID, &jobID, &l.Tool, &l.Material, &l.MaterialUUID, &l.Brand, &l.Name, &l.MM, &l.Grams, &source,
+		if err = rows.Scan(&l.ID, &jobID, &l.Tool, &l.Material, &l.MaterialUUID, &l.Brand, &l.Name, &l.Color,
+			&l.SpoolID, &l.SpoolSource, &l.MM, &l.Grams, &source,
 			&rule, &price, &cost, &l.Currency); err != nil {
 			return fmt.Errorf("read what the prints consumed: %w", err)
 		}

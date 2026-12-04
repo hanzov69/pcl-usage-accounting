@@ -12,7 +12,9 @@ func TestResolvePicksTheMostSpecificRule(t *testing.T) {
 		{ID: 2, Type: "PETG", MicrosPerGram: 25_000},
 		{ID: 3, Type: "PETG", Brand: "Prusament", MicrosPerGram: 30_000},
 		{ID: 4, Brand: "Prusament", Name: "PETG Tungsten 75%", MicrosPerGram: 400_000},
-		{ID: 5, MaterialUUID: "abc", MicrosPerGram: 500_000},
+		{ID: 5, MaterialUUID: "abc", Brand: "Renamed since", MicrosPerGram: 500_000},
+		{ID: 6, Type: "PETG", Brand: "Polymaker", Color: "White", MicrosPerGram: 15_730},
+		{ID: 7, Type: "PETG", Brand: "Polymaker", Name: "PETG", Color: "White", MicrosPerGram: 16_000},
 	}
 
 	cases := []struct {
@@ -26,6 +28,9 @@ func TestResolvePicksTheMostSpecificRule(t *testing.T) {
 		{"a brand and type beat the type", pricing.Material{Type: "PETG", Brand: "prusament"}, 3},
 		{"a product beats its brand and type", pricing.Material{Type: "PETG", Brand: "Prusament", Name: "PETG Tungsten 75%"}, 4},
 		{"an exact material beats everything", pricing.Material{Type: "PETG", Brand: "Prusament", Name: "PETG Tungsten 75%", MaterialUUID: "ABC"}, 5},
+		{"a color narrows a brand", pricing.Material{Type: "PETG", Brand: "Polymaker", Color: "white"}, 6},
+		{"a product and a color beat the color alone", pricing.Material{Type: "PETG", Brand: "Polymaker", Name: "PETG", Color: "White"}, 7},
+		{"another color of the brand falls to the type", pricing.Material{Type: "PETG", Brand: "Polymaker", Color: "Black"}, 2},
 	}
 
 	for _, c := range cases {

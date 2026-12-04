@@ -28,6 +28,7 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
 )
 
 // maxBody is the largest request body a route reads.
@@ -58,6 +59,12 @@ const (
 	kindSink      = "sink"
 )
 
+// Filaments lists the filaments the spool extension holds, as spools.Client
+// does. It answers false where that extension is not installed.
+type Filaments interface {
+	Filaments(ctx context.Context) ([]spools.Filament, bool)
+}
+
 // Printers is the follower's view of the fleet.
 type Printers interface {
 	Printers() []follow.Printer
@@ -71,6 +78,7 @@ type Routes struct {
 	settings  func() follow.Settings
 	groups    groups.Lookup
 	access    Access
+	filaments Filaments
 	who       func(*http.Request) string
 	log       *slog.Logger
 	mux       *http.ServeMux
@@ -100,6 +108,7 @@ func New(store *ledger.Store, printers Printers, directory Directory, settings f
 	mux.HandleFunc("PUT /claims", rt.claim)
 	mux.HandleFunc("POST /groups/refresh", rt.refreshGroups)
 	mux.HandleFunc("GET /export", rt.export)
+	mux.HandleFunc("GET /filaments", rt.listFilaments)
 	mux.HandleFunc("GET /prices", rt.prices)
 	mux.HandleFunc("POST /prices", rt.addPrice)
 	mux.HandleFunc("DELETE /prices/{id}", rt.retirePrice)
@@ -122,6 +131,14 @@ func New(store *ledger.Store, printers Printers, directory Directory, settings f
 // the person it authorized in the request's context, which only the host can
 // do, so a test names its caller this way.
 func (rt *Routes) PrincipalFrom(who func(*http.Request) string) { rt.who = who }
+
+// WithFilaments gives the routes the spool extension's filaments, which a
+// price can then be written for by picking one.
+func (rt *Routes) WithFilaments(filaments Filaments) *Routes {
+	rt.filaments = filaments
+
+	return rt
+}
 
 // ServeHTTP notes who is calling, so a person who opens the page is in the
 // list of people even on a server whose directory lists nobody.
@@ -245,6 +262,9 @@ type lineBody struct {
 	Material      string  `json:"material"`
 	Brand         string  `json:"brand,omitempty"`
 	Name          string  `json:"name,omitempty"`
+	Color         string  `json:"color,omitempty"`
+	SpoolID       string  `json:"spool_id,omitempty"`
+	SpoolSource   string  `json:"spool_source,omitempty"`
 	MaterialUUID  string  `json:"material_uuid,omitempty"`
 	MM            float64 `json:"mm"`
 	Grams         float64 `json:"grams"`
@@ -291,7 +311,7 @@ func jobOf(j ledger.Job) jobBody {
 		out.CostMicros += l.CostMicros
 		out.Unpriced = out.Unpriced || !l.Priced
 		out.Lines = append(out.Lines, lineBody{
-			ID: l.ID, Brand: l.Brand, Name: l.Name,
+			ID: l.ID, Brand: l.Brand, Name: l.Name, Color: l.Color, SpoolID: l.SpoolID, SpoolSource: l.SpoolSource,
 			Tool: l.Tool, Material: l.Material, MaterialUUID: l.MaterialUUID, MM: l.MM, Grams: l.Grams,
 			Source: string(l.Source), Priced: l.Priced, RuleID: l.RuleID, MicrosPerGram: l.MicrosPerGram,
 			CostMicros: l.CostMicros, Currency: l.Currency,
@@ -319,7 +339,7 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusOK, map[string]any{
 			"currency": settings.Currency, "failed_policy": string(settings.Policy),
 			"principal": rt.who(r), "sees_all": false, "price_rules": len(book),
-			"unpriced_grams": 0, "pending_review": 0, "unassigned_prints": 0,
+			"unpriced_grams": 0, "pending_review": 0, "unassigned_prints": 0, "unpriced_types": []string{},
 		})
 
 		return
@@ -353,7 +373,21 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) {
 		unpriced += row.UnpricedGrams
 	}
 
+	// The material types with a line no rule priced: the type prices to
+	// write so that nothing goes uncosted.
+	missing, err := rt.store.UnpricedTypes(r.Context())
+	if err != nil {
+		rt.fail(w, r, err)
+
+		return
+	}
+
+	if missing == nil {
+		missing = []string{}
+	}
+
 	answer(w, http.StatusOK, map[string]any{
+		"unpriced_types":    missing,
 		"currency":          settings.Currency,
 		"failed_policy":     string(settings.Policy),
 		"principal":         rt.who(r),
@@ -682,8 +716,10 @@ func (rt *Routes) settledFor(ctx context.Context, kind ledger.ClaimKind, key str
 // and product, and prices the line again. A printer reports only the type.
 func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Brand string `json:"brand"`
-		Name  string `json:"name"`
+		MaterialUUID string `json:"material_uuid"`
+		Brand        string `json:"brand"`
+		Name         string `json:"name"`
+		Color        string `json:"color"`
 	}
 
 	if !read(w, r, &body) {
@@ -699,8 +735,10 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = rt.store.SetLineMaterial(r.Context(), id, line, strings.TrimSpace(body.Brand), strings.TrimSpace(body.Name),
-		rt.who(r), rt.settings().Currency)
+	err = rt.store.SetLineMaterial(r.Context(), id, line, ledger.Filament{
+		MaterialUUID: strings.TrimSpace(body.MaterialUUID), Brand: strings.TrimSpace(body.Brand),
+		Name: strings.TrimSpace(body.Name), Color: strings.TrimSpace(body.Color),
+	}, rt.who(r), rt.settings().Currency)
 
 	switch {
 	case errors.Is(err, ledger.ErrNoJob):
@@ -741,24 +779,61 @@ func (rt *Routes) refreshGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 type ruleBody struct {
-	ID            int64      `json:"id"`
-	MaterialUUID  string     `json:"material_uuid,omitempty"`
-	Brand         string     `json:"brand,omitempty"`
-	Name          string     `json:"name,omitempty"`
-	Type          string     `json:"type,omitempty"`
-	MicrosPerGram int64      `json:"micros_per_gram"`
-	MicrosPerKg   int64      `json:"micros_per_kg"`
-	CreatedAt     time.Time  `json:"created_at"`
-	CreatedBy     string     `json:"created_by,omitempty"`
-	RetiredAt     *time.Time `json:"retired_at,omitempty"`
+	ID           int64  `json:"id"`
+	MaterialUUID string `json:"material_uuid,omitempty"`
+	Brand        string `json:"brand,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Color        string `json:"color,omitempty"`
+	Type         string `json:"type,omitempty"`
+	// FilamentSource says where the filament a rule names by id is kept.
+	FilamentSource string     `json:"filament_source,omitempty"`
+	MicrosPerGram  int64      `json:"micros_per_gram"`
+	MicrosPerKg    int64      `json:"micros_per_kg"`
+	CreatedAt      time.Time  `json:"created_at"`
+	CreatedBy      string     `json:"created_by,omitempty"`
+	RetiredAt      *time.Time `json:"retired_at,omitempty"`
 }
 
 func ruleOf(r ledger.Rule) ruleBody {
 	return ruleBody{
-		ID: r.ID, MaterialUUID: r.MaterialUUID, Brand: r.Brand, Name: r.Name, Type: r.Type,
-		MicrosPerGram: r.MicrosPerGram, MicrosPerKg: r.MicrosPerGram * gramsPerKilogram,
+		ID: r.ID, MaterialUUID: r.MaterialUUID, Brand: r.Brand, Name: r.Name, Color: r.Color, Type: r.Type,
+		FilamentSource: r.FilamentSource,
+		MicrosPerGram:  r.MicrosPerGram, MicrosPerKg: r.MicrosPerGram * gramsPerKilogram,
 		CreatedAt: r.CreatedAt, CreatedBy: r.CreatedBy, RetiredAt: r.RetiredAt,
 	}
+}
+
+// listFilaments answers the filaments the spool extension has stock of, so a
+// price is written by picking one and not by typing its name again. Without
+// that extension it answers none, and prices are written by name.
+func (rt *Routes) listFilaments(w http.ResponseWriter, r *http.Request) {
+	type filamentBody struct {
+		UUID  string `json:"uuid"`
+		Brand string `json:"brand"`
+		Name  string `json:"name"`
+		Type  string `json:"type"`
+		Color string `json:"color"`
+	}
+
+	out := []filamentBody{}
+	available := false
+
+	if rt.filaments != nil {
+		var held []spools.Filament
+
+		if held, available = rt.filaments.Filaments(r.Context()); available {
+			for _, f := range held {
+				out = append(out, filamentBody{UUID: f.UUID, Brand: f.Brand, Name: f.Name, Type: f.Type, Color: f.ColorRGBA})
+			}
+		}
+	}
+
+	source := ""
+	if available {
+		source = spools.Source
+	}
+
+	answer(w, http.StatusOK, map[string]any{"available": available, "source": source, "filaments": out})
 }
 
 func (rt *Routes) prices(w http.ResponseWriter, r *http.Request) {
@@ -782,8 +857,11 @@ func (rt *Routes) addPrice(w http.ResponseWriter, r *http.Request) {
 		MaterialUUID string `json:"material_uuid"`
 		Brand        string `json:"brand"`
 		Name         string `json:"name"`
+		Color        string `json:"color"`
 		Type         string `json:"type"`
-		MicrosPerKg  *int64 `json:"micros_per_kg"`
+		// FilamentSource names where a filament given by id is kept.
+		FilamentSource string `json:"filament_source"`
+		MicrosPerKg    *int64 `json:"micros_per_kg"`
 	}
 
 	if !read(w, r, &body) {
@@ -798,9 +876,10 @@ func (rt *Routes) addPrice(w http.ResponseWriter, r *http.Request) {
 
 	rule, err := rt.store.AddRule(r.Context(), pricing.Rule{
 		MaterialUUID: strings.TrimSpace(body.MaterialUUID), Brand: strings.TrimSpace(body.Brand),
-		Name: strings.TrimSpace(body.Name), Type: strings.ToUpper(strings.TrimSpace(body.Type)),
+		Name: strings.TrimSpace(body.Name), Color: strings.TrimSpace(body.Color),
+		Type:          strings.ToUpper(strings.TrimSpace(body.Type)),
 		MicrosPerGram: *body.MicrosPerKg / gramsPerKilogram,
-	}, rt.who(r))
+	}, rt.who(r), strings.TrimSpace(body.FilamentSource))
 	if err != nil {
 		rt.fail(w, r, err)
 
@@ -969,7 +1048,7 @@ func (rt *Routes) export(w http.ResponseWriter, r *http.Request) {
 
 	_ = out.Write([]string{
 		"job_id", "ended", "printer", "file", "outcome", "person", "attribution", "charge_to", "review",
-		"tool", "material", "source", "mm", "grams", "price_per_kg", "cost", "currency", "brand", "product", "group",
+		"tool", "material", "source", "mm", "grams", "price_per_kg", "cost", "currency", "brand", "product", "group", "color", "spool",
 	})
 
 	for {
@@ -1003,7 +1082,7 @@ func writeJob(out *csv.Writer, j ledger.Job) {
 	}
 
 	if len(j.Lines) == 0 {
-		_ = out.Write(append(head, "", "", "", "", "", "", "", "", "", "", j.GroupName))
+		_ = out.Write(append(head, "", "", "", "", "", "", "", "", "", "", j.GroupName, "", ""))
 
 		return
 	}
@@ -1018,7 +1097,7 @@ func writeJob(out *csv.Writer, j ledger.Job) {
 		_ = out.Write(append(head[:len(head):len(head)],
 			l.Tool, l.Material, string(l.Source),
 			strconv.FormatFloat(l.MM, 'f', 1, 64), strconv.FormatFloat(l.Grams, 'f', 2, 64),
-			price, cost, l.Currency, l.Brand, l.Name, j.GroupName))
+			price, cost, l.Currency, l.Brand, l.Name, j.GroupName, l.Color, l.SpoolID))
 	}
 }
 
