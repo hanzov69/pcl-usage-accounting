@@ -66,6 +66,8 @@ not track spools:
 - **Names the filament by hand.** A printer reports only the material type. In the Prints view an
   administrator can say which filament of the price book a print used, which prices it again.
 - **Reports** usage and cost by person, printer and material over a period, with a CSV export.
+  In the export a cell of text that begins with `=`, `+`, `-` or `@` has an apostrophe in front,
+  so a spreadsheet shows it and does not run it.
   Prints still running are listed with who started them, and the printer's own page says who it
   is printing for.
 - **Decides who pays for a failed print**: the person, the farm's overhead, or the person with the
@@ -104,9 +106,19 @@ the old price stays on record for the prints it priced.
 ## Who sees what
 
 - **Everybody who can open the page sees their own prints and costs**, and nobody else's: the
-  summary, the prints and the export are all narrowed to them.
+  summary, the prints and the export are all narrowed to them. Of the rest they are told the
+  printers their own prints were made on and the prices in force, without who wrote them. They
+  are not told the other printers, the default owners, the retired prices or the Spool-Sync stock.
 - **A person who may operate the extension sees everything** and is the one who keeps the price
-  book, reassigns prints and sets default owners.
+  book, reassigns prints and sets default owners. Only such a person can change anything.
+- **Another extension can read and can claim a print**, and nothing more. The server asks no
+  permission of an extension an operator let call this one, so this extension decides: every
+  change but `PUT /claims` is refused to it. What it reads is narrowed as for a person who does
+  not operate the extension, to the prints attributed to the extension itself.
+- **The `recorded` event is not narrowed.** It carries the person, the printer, the grams and the
+  cost of every print. It is off until an operator allows this extension to publish. Once
+  allowed, the server delivers it to everybody who may view the extension, which includes people
+  who see only their own prints on the page. Leave it off where costs are private between people.
 - To open the page at all a person needs the Viewer role on extensions, or on the whole server.
   The Access & Groups extension sets that per person or per group, as "Extensions".
 
@@ -136,7 +148,7 @@ Until it is on the marketplace, build it and install the build:
 
 ```bash
 make release   # release/: module.yaml, ui/, one binary per platform
-prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.0 -config <your config.yaml> -from release -approve
+prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.1 -config <your config.yaml> -from release -approve
 ```
 
 `make install` does the same into a throwaway server under `bin/try` and prints how to start it.
@@ -159,6 +171,8 @@ prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.0 -config 
   has its prints entered from the slicer's estimate. That works only for a file the server sent
   to the printer. A file already on the printer, or put there some other way, is entered with
   unknown usage.
+- On a printer that measures nothing, the slicer's figures in the file are trusted. Whoever
+  wrote the file wrote the weight its print is charged for, up to 100 kg a tool.
 - If this extension is not running when a print starts, the filament fed before it came back is
   not counted.
 - Only material is costed. Machine time, electricity and fees are not.
@@ -174,12 +188,25 @@ your `module.yaml`, then use `routes.call`.
   what the audit trail names. `PUT /claims` with `{"subject": "user:ana"}` and exactly one of
   `job_id`, `command_id` or `device_id` names the person instead. `device_id` claims the next
   print on that printer, which is the one to use before `device.print`, when no id exists yet. A
-  print that already ended is reassigned at once; otherwise the claim waits for it. A claim never
-  overrides a person the audit trail named or one an administrator assigned.
-- **Read usage and cost.** `GET /summary`, `GET /jobs` and `GET /jobs/{id}` answer the ledger.
-  `openapi.json` describes every route.
+  print that ended within the last 24 hours is reassigned at once; otherwise the claim waits for
+  it. A claim never overrides a person the audit trail named or one an administrator assigned,
+  and never reassigns a print that ended more than 24 hours ago.
+  - The subject is `user:` and the person's id as the server writes it: lower-case letters,
+    digits and hyphens, 63 characters at most. Anything else is refused.
+  - An id is letters, digits and `. _ : -`, 128 characters at most.
+  - At most 1,000 claims wait at once. One more is refused with `TOO_MANY_CLAIMS`. A claim is
+    dropped when its print ends, and after seven days. Claim shortly before the print starts.
+  - The person appears in `GET /people` once the claim is used on a print, not when it is made.
+- **This is the only change an extension can make.** Every other route that is not a `GET`
+  answers an extension with `PEOPLE_ONLY`.
+- **Read usage and cost.** `GET /summary`, `GET /jobs` and `GET /jobs/{id}` answer the ledger,
+  narrowed as described under [Who sees what](#who-sees-what). `GET /jobs?open=only` answers the
+  prints on a bed. `GET /export` answers CSV a page of prints at a time: ask with `offset` and
+  `limit` until a page comes back empty. `openapi.json` describes every route.
 - **Follow the ledger.** One `recorded` event is published per print entered, with the person,
-  the grams and the cost, once the operator has allowed the module to publish.
+  the printer, the grams and the cost, once the operator has allowed the module to publish. The
+  server then delivers it to everybody who may view this extension, not only to you. See
+  [Who sees what](#who-sees-what).
 
 ## Building
 

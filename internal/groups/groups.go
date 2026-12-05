@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
 )
@@ -86,8 +88,33 @@ func Via(caller Caller, warn func(ctx context.Context, subject, why string)) Loo
 			return Group{}
 		}
 
-		return Group{ID: person.Group.ID, Name: person.Group.Name}
+		return Group{ID: person.Group.ID, Name: Named(person.Group.Name)}
 	}
+}
+
+// maxName is the longest group name kept on a print, in characters.
+const maxName = 100
+
+// Named is a group's name as a print keeps it: without the control
+// characters, without a leading #, and no longer than a name is. A report
+// keeps keys of its own that begin with #, such as the farm's overhead, and
+// a group must not be able to take one of them by its name.
+func Named(name string) string {
+	name = strings.Map(func(c rune) rune {
+		if unicode.IsControl(c) {
+			return -1
+		}
+
+		return c
+	}, name)
+
+	name = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(name), "#"))
+
+	if runes := []rune(name); len(runes) > maxName {
+		name = string(runes[:maxName])
+	}
+
+	return name
 }
 
 // clip is the start of a body, for a log line.

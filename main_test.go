@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/extension"
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
@@ -157,5 +160,42 @@ func TestEveryRouteIsDocumented(t *testing.T) {
 				t.Errorf("openapi.json describes %s %s, which the process does not serve", strings.ToUpper(method), path)
 			}
 		}
+	}
+}
+
+// TestASecondConfigureStopsTheOldFollowerFirst: two followers on one stream
+// would both enter the same print. The old one has ended before the new one
+// begins.
+func TestASecondConfigureStopsTheOldFollowerFirst(t *testing.T) {
+	var (
+		opened  database
+		running atomic.Int32
+		most    atomic.Int32
+	)
+
+	runner := func(ctx context.Context) {
+		if now := running.Add(1); now > most.Load() {
+			most.Store(now)
+		}
+
+		<-ctx.Done()
+		// The old follower is still at work for a moment after it is told
+		// to stop.
+		time.Sleep(20 * time.Millisecond)
+		running.Add(-1)
+	}
+
+	for range 3 {
+		opened.swap(nil, routes.Unconfigured, runner)
+		// Each runner has begun before the next configure arrives.
+		for running.Load() == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	opened.close()
+
+	if most.Load() != 1 || running.Load() != 0 {
+		t.Errorf("%d followers ran at once and %d are left running, want one and none", most.Load(), running.Load())
 	}
 }

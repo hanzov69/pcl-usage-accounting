@@ -14,8 +14,13 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
+
+	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
 )
 
 // Module is the namespace of the extension asked.
@@ -66,10 +71,22 @@ type Caller interface {
 	Call(ctx context.Context, params routesapi.CallParams) (routesapi.Response, error)
 }
 
+// spoolsKept is how long the list of spools is used before it is read
+// again. A farm ends many prints in a minute and its spools change far less
+// often.
+const spoolsKept = time.Minute
+
 // Client asks the spool extension through the host, as this module itself.
 type Client struct {
 	caller Caller
 	warn   func(ctx context.Context, what, why string)
+	now    func() time.Time
+
+	mu sync.Mutex
+	// filamentOf is the filament id of every spool, as last read in full, and
+	// readAt when that was.
+	filamentOf map[string]string
+	readAt     time.Time
 }
 
 // New returns a client. warn is told of a failure that is not simply the
@@ -79,8 +96,12 @@ func New(caller Caller, warn func(ctx context.Context, what, why string)) *Clien
 		warn = func(context.Context, string, string) {}
 	}
 
-	return &Client{caller: caller, warn: warn}
+	return &Client{caller: caller, warn: warn, now: time.Now}
 }
+
+// SetClock replaces the clock the kept list of spools is aged by, for a test
+// that should not wait.
+func (c *Client) SetClock(now func() time.Time) { c.now = now }
 
 // get reads one route of the extension into v. It answers false when the
 // extension is not installed, not running or not approved, which is no
@@ -128,9 +149,19 @@ func (c *Client) Usage(ctx context.Context, jobID string) ([]Use, bool) {
 	uses := make([]Use, 0, len(body.Spools))
 
 	for _, u := range body.Spools {
-		if u.Grams > 0 {
-			uses = append(uses, u)
+		// A weight no print can have is read as not counted, and the tool is
+		// then entered from what this module measured.
+		if u.Grams <= 0 || u.Grams > usage.MaxGrams {
+			continue
 		}
+
+		// A color that is neither a number nor a plain name is dropped: it
+		// is shown as a swatch and written into the export.
+		if !pricing.ValidColor(u.ColorRGBA) {
+			u.ColorRGBA = ""
+		}
+
+		uses = append(uses, u)
 	}
 
 	if len(uses) == 0 {
@@ -148,8 +179,28 @@ func (c *Client) Usage(ctx context.Context, jobID string) ([]Use, bool) {
 }
 
 // spoolFilaments answers the filament id of every spool the extension
-// holds, by spool id.
+// holds, by spool id. A list read in full is kept for a minute, so the
+// prints that end within it do not each read every spool again. One that
+// could not be read to its end is used once and not kept.
 func (c *Client) spoolFilaments(ctx context.Context) map[string]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.filamentOf != nil && c.now().Sub(c.readAt) < spoolsKept {
+		return c.filamentOf
+	}
+
+	out, whole := c.readSpools(ctx)
+	if whole {
+		c.filamentOf, c.readAt = out, c.now()
+	}
+
+	return out
+}
+
+// readSpools reads every page of the spools, and answers false when a page
+// could not be read or the listing did not end.
+func (c *Client) readSpools(ctx context.Context) (map[string]string, bool) {
 	out := map[string]string{}
 
 	for page, offset := 0, 0; page < maxPages; page++ {
@@ -163,7 +214,7 @@ func (c *Client) spoolFilaments(ctx context.Context) map[string]string {
 
 		query := url.Values{"offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(pageLimit)}}
 		if !c.get(ctx, "/spools", query.Encode(), &body) {
-			break
+			return out, false
 		}
 
 		for _, s := range body.Spools {
@@ -171,13 +222,13 @@ func (c *Client) spoolFilaments(ctx context.Context) map[string]string {
 		}
 
 		if body.Next == nil || len(body.Spools) == 0 {
-			break
+			return out, true
 		}
 
 		offset = *body.Next
 	}
 
-	return out
+	return out, false
 }
 
 // Filaments answers the filaments the extension has stock of, the ones a
@@ -198,7 +249,13 @@ func (c *Client) Filaments(ctx context.Context) ([]Filament, bool) {
 			return nil, false
 		}
 
-		out = append(out, body.Rows...)
+		for _, f := range body.Rows {
+			if !pricing.ValidColor(f.ColorRGBA) {
+				f.ColorRGBA = ""
+			}
+
+			out = append(out, f)
+		}
 
 		if body.Next == nil || len(body.Rows) == 0 {
 			break

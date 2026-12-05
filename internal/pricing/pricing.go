@@ -9,6 +9,8 @@ package pricing
 import (
 	"math"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
 )
@@ -146,8 +148,72 @@ func sameType(rule, material string) bool {
 	return material != "" && strings.EqualFold(strings.TrimSpace(rule), usage.BaseType(material))
 }
 
+// The bounds of a price, per kilogram as people write it. A price below the
+// lowest is less than one micro a gram, which this module cannot hold. Zero
+// is still a price: the filament is free.
+const (
+	MinMicrosPerKg = 1_000
+	MaxMicrosPerKg = 1_000_000_000_000
+)
+
+// MaxCostMicros is the most one line is said to cost: a billion units of
+// the currency. The heaviest line at the highest price costs a tenth of it.
+const MaxCostMicros = 1_000_000_000 * MicrosPerUnit
+
 // Cost is what grams of a material cost at a price per gram, in micros,
-// rounded to the nearest one.
+// rounded to the nearest one. It never answers more than MaxCostMicros or
+// less than its negative, and a weight that is not a number costs nothing,
+// so no figure a printer or a person gave can overflow a total.
 func Cost(grams float64, microsPerGram int64) int64 {
-	return int64(math.Round(grams * float64(microsPerGram)))
+	cost := math.Round(grams * float64(microsPerGram))
+
+	switch {
+	case math.IsNaN(cost):
+		return 0
+	case cost >= MaxCostMicros:
+		return MaxCostMicros
+	case cost <= -MaxCostMicros:
+		return -MaxCostMicros
+	}
+
+	return int64(cost)
+}
+
+// The longest color a line or a price carries, counted in characters.
+const maxColor = 40
+
+// ValidColor says the text is a color this module keeps: nothing, a number
+// as # and six or eight hexadecimal digits, or a plain name of letters,
+// digits, spaces and the punctuation a product name carries. Anything else could be read as markup or as a
+// formula by whatever shows it.
+func ValidColor(color string) bool {
+	if color == "" {
+		return true
+	}
+
+	if digits, numbered := strings.CutPrefix(color, "#"); numbered {
+		if len(digits) != 6 && len(digits) != 8 {
+			return false
+		}
+
+		for _, c := range digits {
+			if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	if utf8.RuneCountInString(color) > maxColor {
+		return false
+	}
+
+	for _, c := range color {
+		if !unicode.IsLetter(c) && !unicode.IsDigit(c) && !strings.ContainsRune(" -_.,()/&+'", c) {
+			return false
+		}
+	}
+
+	return true
 }

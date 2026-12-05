@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -329,12 +331,25 @@ func TestARestartInTheMiddleOfAPrintKeepsWhatWasCounted(t *testing.T) {
 			}}
 		}
 
-		run(t, db, reading(100), charge.PolicyOverhead, nil,
+		before, _ := run(t, db, reading(100), charge.PolicyOverhead, nil,
 			busapi.Window{Cursor: "c1", Events: []json.RawMessage{
 				envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", Started: begun}),
 			}},
 			busapi.Window{Cursor: "c2", Telemetry: []json.RawMessage{sample("p1", "0", connectorapi.OdometerE, 400.0)}},
+			busapi.Window{Telemetry: []json.RawMessage{sample("p1", "0", connectorapi.OdometerE, 600.0)}},
 		)
+
+		// A printer reports its odometer about once a second. The meter is
+		// not written for each reading: the one a moment after the last write
+		// is held in memory only.
+		meters, err := before.Meters(context.Background(), "p1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if m, ok := meters["0"]; !ok || m.MM != 300 || m.Last.E == nil || *m.Last.E != 400 {
+			t.Errorf("the stored meter reads %+v, want the 300 mm counted at the reading of 400", meters)
+		}
 
 		// The process stopped. The printer fed another 500 mm before it came
 		// back, which the listing of the printers shows.
@@ -394,6 +409,12 @@ func TestAPrintAQueueStartedGoesToThePersonItClaimedFor(t *testing.T) {
 		claimed, _ := store.Job(context.Background(), "j1")
 		if claimed.Subject != "user:ana" || claimed.Attribution != charge.SourceExtension {
 			t.Errorf("the claimed print reads %s, %s", claimed.Subject, claimed.Attribution)
+		}
+
+		// The claim was used, so its person is one the ledger now lists. The
+		// claim alone listed nobody.
+		if people, _ := store.People(context.Background()); len(people) != 1 || people[0].Subject != "user:ana" {
+			t.Errorf("the people read %+v", people)
 		}
 
 		// Without a claim the report still says which extension started it.
@@ -604,5 +625,141 @@ func TestAPrintTheSpoolExtensionCountedIsEnteredFromItsFigures(t *testing.T) {
 		if extension.asked["j1"] != 2 {
 			t.Errorf("the extension was asked %d times, want twice for a print it was still counting", extension.asked["j1"])
 		}
+	})
+}
+
+// flaky is a device door whose every second listing fails. The follower
+// lists once before it subscribes and once more for the first window, so
+// the stream opens each time and its first window then fails.
+type flaky struct {
+	fleet
+
+	listed int
+	// spared is how many listings are answered whatever their turn.
+	spared int
+}
+
+func (f *flaky) List(ctx context.Context, p deviceapi.ListParams) (deviceapi.Page, error) {
+	if f.spared > 0 {
+		f.spared--
+
+		return f.fleet.List(ctx, p)
+	}
+
+	f.listed++
+	if f.listed%2 == 0 {
+		return deviceapi.Page{}, errors.New("the host is busy")
+	}
+
+	return f.fleet.List(ctx, p)
+}
+
+// TestTheWaitGrowsWhileEveryWindowFails: a stream that opens and whose
+// windows cannot be applied used to be subscribed to again every second for
+// as long as it failed, with the printers listed twice each time.
+func TestTheWaitGrowsWhileEveryWindowFails(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		store := ledger.New(db, func() time.Time { return begun })
+		ctx, cancel := context.WithCancel(context.Background())
+
+		defer cancel()
+
+		var asked []busapi.SubscribeParams
+
+		// The first seven subscriptions fail on their window. The eighth
+		// applies one, and the ninth fails again.
+		subscribe := func(_ context.Context, p busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+			asked = append(asked, p)
+
+			return onWindow(busapi.Window{})
+		}
+
+		devices := &flaky{fleet: fleet{devices: map[string]deviceapi.Device{}}}
+
+		f := follow.New(devices, subscribe, store,
+			func() follow.Settings { return follow.Settings{Currency: "USD"} },
+			nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		var waits []time.Duration
+
+		f.SetWait(func(_ context.Context, d time.Duration) {
+			waits = append(waits, d)
+
+			switch len(waits) {
+			case 7:
+				// The host recovers for one subscription: both its listings
+				// are answered.
+				devices.spared = 2
+			case 9:
+				cancel()
+			}
+		})
+
+		f.Run(ctx)
+
+		want := []time.Duration{
+			time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second,
+			30 * time.Second, 30 * time.Second,
+			// A window was applied, so the wait starts over.
+			time.Second, 2 * time.Second,
+		}
+
+		if !slices.Equal(waits, want) {
+			t.Errorf("the waits were %v, want %v", waits, want)
+		}
+
+		// The host is asked for a window of two seconds, not its own fifth
+		// of one.
+		if len(asked) == 0 || asked[0].IntervalMS != 2000 {
+			t.Errorf("the stream was asked for with %+v", asked)
+		}
+	})
+}
+
+// TestAnUnchangedCursorIsNotWrittenAgain: a window that holds only telemetry
+// carries the cursor of the one before it, five times a second on the host's
+// own window.
+func TestAnUnchangedCursorIsNotWrittenAgain(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		store := ledger.New(db, func() time.Time { return begun })
+		ctx, cancel := context.WithCancel(context.Background())
+
+		const cursorKey = "stream.cursor"
+
+		kept := func() string {
+			value, err := store.Value(context.Background(), cursorKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return value
+		}
+
+		subscribe := func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+			defer cancel()
+
+			if err := onWindow(busapi.Window{Cursor: "c1"}); err != nil || kept() != "c1" {
+				t.Errorf("the first cursor is kept as %q, %v", kept(), err)
+			}
+
+			// Whatever is in the store now shows whether it is written again.
+			if err := store.SetValue(context.Background(), cursorKey, "untouched"); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := onWindow(busapi.Window{Cursor: "c1"}); err != nil || kept() != "untouched" {
+				t.Errorf("the same cursor was written again: the store holds %q, %v", kept(), err)
+			}
+
+			if err := onWindow(busapi.Window{Cursor: "c2"}); err != nil || kept() != "c2" {
+				t.Errorf("a new cursor is kept as %q, %v", kept(), err)
+			}
+
+			return nil
+		}
+
+		follow.New(&fleet{devices: map[string]deviceapi.Device{}}, subscribe, store,
+			func() follow.Settings { return follow.Settings{Currency: "USD"} },
+			nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).Run(ctx)
 	})
 }

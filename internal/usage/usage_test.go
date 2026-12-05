@@ -158,3 +158,24 @@ func TestResolveAnswersNothingWhenNothingIsKnown(t *testing.T) {
 		t.Fatalf("got %+v, want no lines", lines)
 	}
 }
+
+// TestNoLineWeighsMoreThanASpoolCould: an odometer or a slicer that reports
+// a figure no print can have is held to the most a line may weigh.
+func TestNoLineWeighsMoreThanASpoolCould(t *testing.T) {
+	lines := usage.Resolve(usage.Print{Tools: []usage.Tool{{ID: "0", Material: "PLA", Metered: true, MeteredMM: 1e12}}})
+	if len(lines) != 1 || lines[0].Grams != usage.MaxGrams {
+		t.Errorf("the odometer's line reads %+v", lines)
+	}
+
+	lines = usage.Resolve(usage.Print{
+		Finished:  true,
+		Estimates: []usage.Estimate{{Tool: "0", Material: "PLA", MM: 10, Grams: 1e9}},
+	})
+	if len(lines) != 1 || lines[0].Grams != usage.MaxGrams {
+		t.Errorf("the slicer's line reads %+v", lines)
+	}
+
+	if usage.Bounded(math.NaN()) != 0 || usage.Bounded(-1) != 0 || usage.Bounded(12.5) != 12.5 {
+		t.Error("a weight is not held between nothing and the most a line may weigh")
+	}
+}

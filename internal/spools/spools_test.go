@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
 
@@ -108,5 +109,71 @@ func TestTheFilamentsInStockAreListed(t *testing.T) {
 	if !ok || len(filaments) != 1 || filaments[0].UUID != "f-1" || filaments[0].Brand != "Polymaker" ||
 		filaments[0].Name != "PETG" || filaments[0].Type != "PETG" || filaments[0].ColorRGBA != "#F8FAF8" {
 		t.Fatalf("the filaments read %+v, %v", filaments, ok)
+	}
+}
+
+// TestTheSpoolsAreReadOnceAMinute: a farm ends many prints in a minute, and
+// each used to read every spool the extension holds.
+func TestTheSpoolsAreReadOnceAMinute(t *testing.T) {
+	e := &extension{bodies: map[string]string{
+		"/jobs/":                     `{"spools":[{"tool":"0","spool_id":"s-1","material":"PETG","grams":10}]}`,
+		"/spools?limit=100&offset=0": `{"spools":[{"id":"s-1","material_uuid":"f-1"}],"next":null}`,
+	}}
+
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+	c := spools.New(e, nil)
+	c.SetClock(func() time.Time { return now })
+
+	listings := func() int {
+		n := 0
+
+		for _, asked := range e.asked {
+			if strings.HasPrefix(asked, "/spools") {
+				n++
+			}
+		}
+
+		return n
+	}
+
+	for _, job := range []string{"j-1", "j-2", "j-3"} {
+		if uses, ok := c.Usage(context.Background(), job); !ok || len(uses) != 1 || uses[0].MaterialUUID != "f-1" {
+			t.Fatalf("the uses of %s read %+v, %v", job, uses, ok)
+		}
+	}
+
+	if listings() != 1 {
+		t.Fatalf("three prints read the spools %d times, want once", listings())
+	}
+
+	now = now.Add(61 * time.Second)
+
+	if _, ok := c.Usage(context.Background(), "j-4"); !ok || listings() != 2 {
+		t.Errorf("a minute later the spools were read %d times in all, want twice", listings())
+	}
+}
+
+// TestWhatTheSpoolExtensionSaysIsHeldToAShape: a weight no print can have is
+// not counted, and a color that is neither a number nor a plain name is
+// dropped, since it is drawn as a swatch and written into the export.
+func TestWhatTheSpoolExtensionSaysIsHeldToAShape(t *testing.T) {
+	e := &extension{bodies: map[string]string{
+		"/jobs/j-1/usage": `{"spools":[
+			{"tool":"0","spool_id":"s-1","material":"PETG","color_rgba":"red;background:url(//evil)","grams":10},
+			{"tool":"1","spool_id":"s-2","material":"PLA","color_rgba":"#000000","grams":100000.5}]}`,
+		"/spools":    `{"spools":[],"next":null}`,
+		"/materials": `{"rows":[{"uuid":"f-1","name":"PETG","brand_name":"X","type":"PETG","color_rgba":"=1+1"}],"next":null}`,
+	}}
+
+	c := spools.New(e, nil)
+
+	uses, ok := c.Usage(context.Background(), "j-1")
+	if !ok || len(uses) != 1 || uses[0].Tool != "0" || uses[0].ColorRGBA != "" || uses[0].Grams != 10 {
+		t.Errorf("the uses read %+v, %v", uses, ok)
+	}
+
+	if filaments, _ := c.Filaments(context.Background()); len(filaments) != 1 || filaments[0].ColorRGBA != "" {
+		t.Errorf("the filaments read %+v", filaments)
 	}
 }

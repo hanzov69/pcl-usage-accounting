@@ -24,6 +24,19 @@ export type Dimension = Schemas['Summary']['by'];
 /** The key of the farm's overhead in a summary by person. */
 export const OVERHEAD = '#overhead';
 
+/** How many prints on a bed one answer holds, which is the most the route answers. */
+const OPEN_PRINTS = 500;
+
+/**
+ * How many prints one page of the export holds. A print is a few rows of a
+ * few hundred bytes, so a page of this many stays far under what the host
+ * relays.
+ */
+const EXPORT_PAGE = 250;
+
+/** The most pages one export reads: a bound on a loop that a server ends. */
+const EXPORT_PAGES = 4000;
+
 /** A range of time, as the two RFC 3339 bounds the routes take. */
 export interface Range {
   readonly from: string;
@@ -46,16 +59,12 @@ export const ledgerOn = (host: ModuleHost) => {
         { query: { ...range, open: 'true', offset, limit } },
         signal,
       ),
-    /** The print on a printer's bed, and undefined when the ledger holds none. */
-    current: async (deviceId: string): Promise<Job | undefined> => {
-      const page = await routes.listJobs(
-        { query: { device_id: deviceId, open: 'true', limit: 1 } },
-        signal,
-      );
-      const newest = page.jobs[0];
-
-      return newest && newest.ended === undefined ? newest : undefined;
-    },
+    /**
+     * Every print on a bed that the person may see, newest first. One request
+     * answers for the whole farm, and the ledger counts nothing to answer it.
+     */
+    openPrints: () =>
+      routes.listJobs({ query: { open: 'only', limit: OPEN_PRINTS } }, signal),
     adjust: (id: string, body: Schemas['JobChange']) =>
       routes.adjustJob({ path: { id }, body }, signal),
     setMaterial: (id: string, line: number, filament: FilamentChoice) =>
@@ -63,8 +72,28 @@ export const ledgerOn = (host: ModuleHost) => {
     /** The filaments the spool extension holds, and none where it is not installed. */
     filaments: () => routes.listFilaments({}, signal),
     refreshGroups: () => routes.refreshGroups({}, signal),
-    exportCsv: async (range: Range): Promise<Blob> =>
-      (await routes.exportJobs({ query: range }, signal)).blob(),
+    /**
+     * The prints of a range as one CSV file. The server answers a page of
+     * prints at a time, since the host relays no answer over one mebibyte.
+     * The pages are read one after another and put end to end: the first
+     * carries the heading row, and a page with nothing in it is the end.
+     */
+    exportCsv: async (range: Range): Promise<Blob> => {
+      const pages: Blob[] = [];
+      for (let page = 0; page < EXPORT_PAGES; page += 1) {
+        const response = await routes.exportJobs(
+          {
+            query: { ...range, offset: page * EXPORT_PAGE, limit: EXPORT_PAGE },
+          },
+          signal,
+        );
+        const rows = await response.blob();
+        if (rows.size === 0) break;
+        pages.push(rows);
+      }
+
+      return new Blob(pages, { type: 'text/csv' });
+    },
     prices: () => routes.listPrices({}, signal),
     addPrice: (body: Schemas['NewRule']) => routes.addPrice({ body }, signal),
     retirePrice: (id: number) => routes.retirePrice({ path: { id } }, signal),

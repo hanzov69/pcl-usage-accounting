@@ -14,7 +14,7 @@ export interface paths {
         get?: never;
         /**
          * Say who a print belongs to
-         * @description For another extension, such as a queue, that starts prints for people: the audit trail names the extension, and this names the person. Name the print by exactly one of job_id, command_id and device_id; device_id claims the next print on that printer. A print that has already ended is reassigned at once, unless the audit trail named a person for it or an administrator assigned it. Otherwise the claim waits for the print to end. A claim is used once and is dropped after seven days. The host takes operate_resource on the module's instance before this is called.
+         * @description For another extension, such as a queue, that starts prints for people: the audit trail names the extension, and this names the person. Name the print by exactly one of job_id, command_id and device_id; device_id claims the next print on that printer. A print that ended within the last 24 hours is reassigned at once, unless the audit trail named a person for it or an administrator assigned it. One that ended earlier is left as it is. Otherwise the claim waits for the print to end. A claim is used once and is dropped after seven days. At most 1,000 claims wait at once: a new one past that is refused with TOO_MANY_CLAIMS, and one that replaces a waiting claim is still taken. The person is listed by GET /people once the claim is used on a print, not when it is made. This is the one change another extension may make. The host asks no permission of an extension that calls, so the module holds the claim to this shape itself. A person needs operate_resource on the module's instance.
          */
         put: operations["claim-print"];
         post?: never;
@@ -33,7 +33,7 @@ export interface paths {
         };
         /**
          * The prints as CSV
-         * @description The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown. The host takes view_resource on the module's instance before this is called.
+         * @description The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown, newest first. It is answered a page of prints at a time, since the host relays no answer over one mebibyte: ask with offset 0, then on by limit, until a page comes back empty. The heading row is on the page at offset 0 only, so the pages put end to end are one file. A page that would not fit one answer is refused with PAGE_TOO_LARGE: ask again with a smaller limit. A cell of text that begins with =, +, -, @, a tab or a carriage return has an apostrophe put in front, so a spreadsheet does not read it as a formula. The host takes view_resource on the module's instance before this is called.
          */
         get: operations["export-jobs"];
         put?: never;
@@ -53,7 +53,7 @@ export interface paths {
         };
         /**
          * The filaments a price can be written for
-         * @description The filaments the spool extension has stock of, so a price is written by picking one and is then matched by the filament's id. Without that extension it answers none, and prices are written by brand, product line, color and type. The host takes view_resource on the module's instance before this is called.
+         * @description The filaments the spool extension has stock of, so a price is written by picking one and is then matched by the filament's id. Without that extension it answers none, and prices are written by brand, product line, color and type. A caller who may not operate the module is answered none. The host takes view_resource on the module's instance before this is called.
          */
         get: operations["list-filaments"];
         put?: never;
@@ -75,7 +75,7 @@ export interface paths {
         put?: never;
         /**
          * Give earlier prints a group
-         * @description Gives every settled print that has no group the group its person is in now, as the groups extension answers it. A print that already has a group keeps it, since the group a print was made under is history. It is what to run after installing the groups extension or after first putting people in groups. The host takes operate_resource on the module's instance before this is called.
+         * @description Gives every settled print that has no group the group its person is in now, as the groups extension answers it. A print that already has a group keeps it, since the group a print was made under is history. It is what to run after installing the groups extension or after first putting people in groups. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.
          */
         post: operations["refresh-groups"];
         delete?: never;
@@ -123,7 +123,7 @@ export interface paths {
         head?: never;
         /**
          * Reassign or review a print
-         * @description Reassigns a settled print to another person, moves its cost between the person and the farm's overhead, or resolves a pending review. Each field that changes is recorded with who changed it. A print still on the bed is refused with JOB_NOT_SETTLED. The host takes operate_resource on the module's instance before this is called.
+         * @description Reassigns a settled print to another person, moves its cost between the person and the farm's overhead, or resolves a pending review. Each field that changes is recorded with who changed it. A print still on the bed is refused with JOB_NOT_SETTLED. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.
          */
         patch: operations["adjust-job"];
         trace?: never;
@@ -138,7 +138,7 @@ export interface paths {
         get?: never;
         /**
          * Say which filament a print consumed
-         * @description Records which filament one line of a settled print consumed, which a printer does not report, and prices the line again by the rule that now matches. The change is recorded with who made it. Empty names put the line back to what the printer reported. A line the print does not have is refused with LINE_NOT_FOUND. The host takes operate_resource on the module's instance before this is called.
+         * @description Records which filament one line of a settled print consumed, which a printer does not report, and prices the line again by the rule that now matches. The change is recorded with who made it. Empty names put the line back to what the printer reported. A line the print does not have is refused with LINE_NOT_FOUND. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.
          */
         put: operations["set-line-material"];
         post?: never;
@@ -177,13 +177,13 @@ export interface paths {
         };
         /**
          * The price book
-         * @description The price rules in force, newest first, and the retired ones too when asked. The host takes view_resource on the module's instance before this is called.
+         * @description The price rules in force, newest first, and the retired ones too when asked. A caller who may not operate the module is answered the rules in force only, without who wrote each. The host takes view_resource on the module's instance before this is called.
          */
         get: operations["list-prices"];
         put?: never;
         /**
          * Add a price rule
-         * @description Writes a rule into the price book. A rule in force that sets exactly the same fields is retired, so a new price replaces the old one. Prints already in the ledger keep the price they were given. The host takes operate_resource on the module's instance before this is called.
+         * @description Writes a rule into the price book. A rule in force that sets exactly the same fields is retired, so a new price replaces the old one. Prints already in the ledger keep the price they were given. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.
          */
         post: operations["add-price"];
         delete?: never;
@@ -203,7 +203,7 @@ export interface paths {
         put?: never;
         /**
          * Price the unpriced lines
-         * @description Gives every line no rule had priced the price the book holds for it now. It is what to run after writing the first prices, since prints made before then were recorded without one. The host takes operate_resource on the module's instance before this is called.
+         * @description Gives every line no rule had priced the price the book holds for it now. It is what to run after writing the first prices, since prints made before then were recorded without one. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.
          */
         post: operations["apply-prices"];
         delete?: never;
@@ -224,7 +224,7 @@ export interface paths {
         post?: never;
         /**
          * Retire a price rule
-         * @description Takes a rule out of force. Lines it already priced keep their price. A rule that is not in force is refused with RULE_NOT_FOUND. The host takes operate_resource on the module's instance before this is called.
+         * @description Takes a rule out of force. Lines it already priced keep their price. A rule that is not in force is refused with RULE_NOT_FOUND. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.
          */
         delete: operations["retire-price"];
         options?: never;
@@ -241,7 +241,7 @@ export interface paths {
         };
         /**
          * The printers and their default owners
-         * @description Every printer the module may see, with the person its prints belong to when nobody is named for one. The host takes view_resource on the module's instance before this is called.
+         * @description Every printer the module follows, with the person its prints belong to when nobody is named for one. A caller who may not operate the module is answered only the printers their own prints were made on, without the default owners. The host takes view_resource on the module's instance before this is called.
          */
         get: operations["list-printers"];
         put?: never;
@@ -262,7 +262,7 @@ export interface paths {
         get?: never;
         /**
          * Set a printer's default owner
-         * @description Sets the person a printer's prints belong to when nobody is named for one, such as a print started at the printer's own screen. An empty subject clears it. Prints already in the ledger are not changed. The host takes operate_resource on the module's instance before this is called.
+         * @description Sets the person a printer's prints belong to when nobody is named for one, such as a print started at the printer's own screen. An empty subject clears it. Prints already in the ledger are not changed. A printer the module does not follow is refused with PRINTER_NOT_FOUND. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.
          */
         put: operations["set-printer-owner"];
         post?: never;
@@ -486,7 +486,7 @@ export interface components {
             lines: components["schemas"]["Line"][];
         };
         JobPage: {
-            /** @description How many prints the filter matches in all. */
+            /** @description How many prints the filter matches in all. With open=only, how many were answered. */
             total: number;
             /** @description One page of them, newest first. */
             jobs: components["schemas"]["Job"][];
@@ -518,7 +518,7 @@ export interface components {
         };
         /** @description What to change on a settled print. A field left out is left as it is. */
         JobChange: {
-            /** @description The person the print now belongs to. An empty string makes it nobody's. */
+            /** @description The person the print now belongs to, by subject: user: and the person's id, such as user:ana. An empty string makes it nobody's. Anything else is refused. */
             subject?: string;
             /**
              * @description Who its cost counts against.
@@ -532,7 +532,7 @@ export interface components {
         };
         /** @description Who a print belongs to, named by exactly one of job_id, command_id and device_id. */
         Claim: {
-            /** @description The person the print belongs to, by subject such as user:ana. */
+            /** @description The person the print belongs to, by subject: user: and the person's id, which is lower-case letters, digits and hyphens, 63 characters at most, such as user:ana. */
             subject: string;
             /** @description The print, by the id the host gave it. */
             job_id?: string;
@@ -542,7 +542,7 @@ export interface components {
             device_id?: string;
         };
         Claimed: {
-            /** @description Whether a print that had already ended was reassigned. */
+            /** @description Whether a print that had already ended was reassigned. false with pending false means the print keeps its person: the audit trail named one, an administrator assigned it, or it ended more than 24 hours ago. */
             applied: boolean;
             /** @description Whether the claim waits for its print to end. */
             pending: boolean;
@@ -557,7 +557,7 @@ export interface components {
             brand?: string;
             /** @description The product line. */
             name?: string;
-            /** @description The color. */
+            /** @description The color: a number as # and 6 or 8 hexadecimal digits, or a plain name of letters, digits, spaces and common punctuation, 40 characters at most. Anything else is refused. */
             color?: string;
         };
         HeldFilament: {
@@ -612,7 +612,7 @@ export interface components {
              * @description When the rule was written.
              */
             created_at: string;
-            /** @description Who wrote it. */
+            /** @description Who wrote it. Absent for a caller who may not operate the module. */
             created_by?: string;
             /**
              * Format: date-time
@@ -634,13 +634,13 @@ export interface components {
             brand?: string;
             /** @description The product line. */
             name?: string;
-            /** @description The color. */
+            /** @description The color: a number as # and 6 or 8 hexadecimal digits, or a plain name of letters, digits, spaces and common punctuation, 40 characters at most. Anything else is refused. */
             color?: string;
             /** @description The material type, such as PLA. */
             type?: string;
             /** @description Where a filament named by id is kept, such as spool-sync. */
             filament_source?: string;
-            /** @description The price of one kilogram, in millionths of the currency unit. */
+            /** @description The price of one kilogram, in millionths of the currency unit: 0 for a free filament, or from 1000 to 1000000000000. A price is kept per gram in whole millionths, so one between 1 and 999 would be kept as nothing and is refused. */
             micros_per_kg: number;
         };
         Applied: {
@@ -664,7 +664,7 @@ export interface components {
             printers: components["schemas"]["Printer"][];
         };
         Owner: {
-            /** @description The person, by subject such as user:ana. An empty string clears the default owner. */
+            /** @description The person, by subject: user: and the person's id, such as user:ana. An empty string clears the default owner. Anything else is refused. */
             subject: string;
         };
         OwnerSet: {
@@ -742,6 +742,10 @@ export interface operations {
                 charge_to?: "user" | "overhead";
                 /** @description true answers only prints that did not finish. */
                 failed?: "true" | "false";
+                /** @description How many prints one page holds, at most 500. Absent means 500. */
+                limit?: number;
+                /** @description How many prints to skip. The heading row is written only when this is 0 or absent. */
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -749,7 +753,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The CSV. */
+            /** @description One page of the CSV. Empty when offset is past the last print. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -820,8 +824,8 @@ export interface operations {
                 charge_to?: "user" | "overhead";
                 /** @description true answers only prints that did not finish. */
                 failed?: "true" | "false";
-                /** @description true includes prints still on the bed. */
-                open?: "true" | "false";
+                /** @description true includes prints still on the bed. only answers just those, newest first, and counts nothing: total is then how many were answered. */
+                open?: "true" | "false" | "only";
                 /** @description How many prints one page answers, at most 500. Absent means 100. */
                 limit?: number;
                 /** @description How many prints to skip. */

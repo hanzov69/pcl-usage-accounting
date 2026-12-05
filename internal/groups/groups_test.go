@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
@@ -57,5 +58,21 @@ func TestEveryFailureReadsAsNoGroup(t *testing.T) {
 
 	if got := groups.None(context.Background(), "user:ana"); got != (groups.Group{}) {
 		t.Errorf("no lookup answered %+v", got)
+	}
+}
+
+// TestAGroupCannotTakeAReportsOwnKey: a report by group keeps the farm's
+// overhead under #overhead. A group named that is read without the #.
+func TestAGroupCannotTakeAReportsOwnKey(t *testing.T) {
+	c := &caller{reply: routesapi.Response{Status: http.StatusOK,
+		Body: []byte(`{"subject":"user:ana","group":{"id":4,"name":" ##overhead\n"}}`)}}
+
+	if got := groups.Via(c, nil)(context.Background(), "user:ana"); got.ID != 4 || got.Name != "overhead" {
+		t.Errorf("the group reads %+v", got)
+	}
+
+	long := strings.Repeat("é", 300)
+	if got := groups.Named(long); len([]rune(got)) != 100 {
+		t.Errorf("a name of 300 characters is kept as %d", len([]rune(got)))
 	}
 }

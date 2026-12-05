@@ -4,9 +4,10 @@
   a printer with no print on its bed, or one whose print nobody is named for.
 -->
 <script lang="ts">
-  import { type Job, ledgerOn, type Person } from './api';
+  import type { Job, Person } from './api';
   import { nameOf } from './format';
   import { heldHost } from './host';
+  import { onBedOf } from './onbed';
 
   interface Props {
     /** The printer this line is about. */
@@ -17,47 +18,47 @@
 
   const host = heldHost();
   const t = host.t;
-  const ledger = ledgerOn(host);
+  // The one answer every line of this session shares. See `onbed.ts`.
+  const shared = onBedOf(host);
+
+  /** How the job number of a printer with no print on its bed reads below. */
+  const NO_PRINT = 'null';
 
   let job = $state.raw<Job | undefined>(undefined);
   let people = $state.raw<readonly Person[]>([]);
 
+  // The printer, as a value of its own: the host may hand the props over
+  // again with nothing changed, and that alone must not run the effect.
+  const printer = $derived(deviceId);
+
   // The printer's own job number, read live. It changes when a print starts
-  // and goes when one ends, which is when the ledger is asked again.
+  // and goes when one ends. A printer's other readings change it not at all,
+  // so nothing below runs for each one.
   const onBed = $derived(
-    JSON.stringify(host.fleet.device(deviceId)?.state['/job/id'] ?? null),
+    JSON.stringify(host.fleet.device(printer)?.state['/job/id'] ?? null),
   );
 
   $effect(() => {
-    // Reading the job number here is what makes this run again when it
-    // changes.
-    if (onBed === '') return undefined;
-    let stale = false;
+    // Reading the two here is what makes this run again when either changes.
+    const id = printer;
+    const number = onBed;
 
-    // The ledger learns of a print a moment after the printer reports it,
-    // so it is asked now and once more shortly after.
-    const read = async (): Promise<void> => {
-      try {
-        const [current, known] = await Promise.all([
-          ledger.current(deviceId),
-          ledger.people(),
-        ]);
-        if (stale) return;
-        job = current;
-        people = known.people;
-      } catch {
-        // A person who may not read the ledger sees no line.
-        if (!stale) job = undefined;
-      }
-    };
+    // A printer with no print on its bed has no owner to show, and the
+    // ledger is asked nothing for it.
+    if (number === NO_PRINT) {
+      shared.idle(id);
+      job = undefined;
 
-    void read();
-    const again = setTimeout(() => void read(), 5000);
+      return undefined;
+    }
 
-    return () => {
-      stale = true;
-      clearTimeout(again);
-    };
+    // This line asks the server nothing itself. It is told the print on its
+    // printer out of the list all the lines share, now and each time that
+    // list is read again.
+    return shared.watch(id, number, (told) => {
+      job = told.job;
+      people = told.people;
+    });
   });
 </script>
 

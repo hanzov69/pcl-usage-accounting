@@ -21,14 +21,19 @@ const MaxPage = 500
 type Filter struct {
 	From, To time.Time
 	// Subject narrows to one person's prints, and Unassigned to nobody's.
-	Subject    *string
-	DeviceID   string
-	Review     charge.Review
-	ChargeTo   charge.Target
-	Limit      int
-	Offset     int
-	OpenToo    bool
+	Subject  *string
+	DeviceID string
+	Review   charge.Review
+	ChargeTo charge.Target
+	Limit    int
+	Offset   int
+	OpenToo  bool
+	// OpenOnly narrows to the prints still on the bed.
+	OpenOnly   bool
 	OnlyFailed bool
+	// Nothing matches no print at all. It is for a caller nobody vouches
+	// for, who is answered an empty report and not a refusal.
+	Nothing bool
 }
 
 // where writes the filter as conditions on jobs j, numbering placeholders
@@ -36,12 +41,19 @@ type Filter struct {
 func (f Filter) where() (string, []any) {
 	clause, args := "WHERE 1 = 1", []any{}
 
+	if f.Nothing {
+		clause = "WHERE 1 = 0"
+	}
+
 	add := func(condition string, value any) {
 		args = append(args, value)
 		clause += fmt.Sprintf(" AND "+condition, len(args))
 	}
 
-	if !f.OpenToo {
+	switch {
+	case f.OpenOnly:
+		clause += " AND j.ended_at IS NULL"
+	case !f.OpenToo:
 		clause += " AND j.ended_at IS NOT NULL"
 	}
 
@@ -104,6 +116,20 @@ func (s *Store) Jobs(ctx context.Context, f Filter) ([]Job, int, error) {
 		return nil, 0, fmt.Errorf("count the prints: %w", err)
 	}
 
+	jobs, err := s.Page(ctx, f)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return jobs, total, nil
+}
+
+// Page answers one page of prints as Jobs does, without counting how many
+// the filter matches in all. It is for a caller that reads page after page,
+// or one that only wants the page.
+func (s *Store) Page(ctx context.Context, f Filter) ([]Job, error) {
+	where, args := f.where()
+
 	limit := f.Limit
 	if limit <= 0 || limit > MaxPage {
 		limit = MaxPage
@@ -118,19 +144,80 @@ func (s *Store) Jobs(ctx context.Context, f Filter) ([]Job, int, error) {
 		ORDER BY COALESCE(j.ended_at, j.started_at) DESC, j.job_id DESC LIMIT %d OFFSET %d`, limit, max(f.Offset, 0)),
 		args...)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read the prints: %w", err)
+		return nil, fmt.Errorf("read the prints: %w", err)
 	}
 
 	jobs, err := scanJobs(rows)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	if err = s.fillLines(ctx, jobs); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
-	return jobs, total, nil
+	return jobs, nil
+}
+
+// Outstanding is what is left for an administrator to do.
+type Outstanding struct {
+	// PendingReview is how many settled prints wait for a review, and
+	// Unassigned how many are charged to a person and attributed to nobody.
+	PendingReview, Unassigned int
+	// UnpricedGrams is the weight no rule has priced.
+	UnpricedGrams float64
+}
+
+// Outstanding counts what is left to do over the whole ledger. Each count
+// reads an index that holds only the rows it counts, so none of them grows
+// with the history. The conditions are written out and not passed as
+// values: that is what lets both engines pick those indexes.
+func (s *Store) Outstanding(ctx context.Context) (Outstanding, error) {
+	var out Outstanding
+
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM jobs WHERE review = 'pending' AND ended_at IS NOT NULL`).Scan(&out.PendingReview)
+	if err != nil {
+		return Outstanding{}, fmt.Errorf("count the prints to review: %w", err)
+	}
+
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM jobs WHERE subject = '' AND charge_to = 'user' AND ended_at IS NOT NULL`).
+		Scan(&out.Unassigned)
+	if err != nil {
+		return Outstanding{}, fmt.Errorf("count the prints attributed to nobody: %w", err)
+	}
+
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(grams), 0) FROM usage_lines WHERE micros_per_gram IS NULL`).Scan(&out.UnpricedGrams)
+	if err != nil {
+		return Outstanding{}, fmt.Errorf("weigh the unpriced lines: %w", err)
+	}
+
+	return out, nil
+}
+
+// DevicesOf answers the printers one person's prints were made on.
+func (s *Store) DevicesOf(ctx context.Context, subject string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT device_id FROM jobs WHERE subject = $1`, subject)
+	if err != nil {
+		return nil, fmt.Errorf("read the printers of %s: %w", subject, err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	out := map[string]bool{}
+
+	for rows.Next() {
+		var device string
+		if err = rows.Scan(&device); err != nil {
+			return nil, fmt.Errorf("read the printers of %s: %w", subject, err)
+		}
+
+		out[device] = true
+	}
+
+	return out, rows.Err()
 }
 
 // Job answers one print, and ErrNoJob for one the ledger does not hold.
@@ -340,7 +427,9 @@ func (s *Store) Summary(ctx context.Context, by Dimension, f Filter) ([]Row, err
 	case ByPerson:
 		key = `CASE WHEN j.charge_to = 'overhead' THEN '` + Overhead + `' ELSE j.subject END`
 	case ByGroup:
-		key = `CASE WHEN j.charge_to = 'overhead' THEN '` + Overhead + `' ELSE j.group_name END`
+		// A group's name is another extension's text. One that begins with #
+		// is counted without it, so no group can be read as the overhead.
+		key = `CASE WHEN j.charge_to = 'overhead' THEN '` + Overhead + `' ELSE LTRIM(j.group_name, '#') END`
 	case ByPrinter:
 		key, label = "j.device_id", "MAX(j.device_name)"
 	case ByMaterial:

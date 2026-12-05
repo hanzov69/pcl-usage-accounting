@@ -1,13 +1,21 @@
 // Package routes is the module's HTTP surface: the reports, the prints, the
 // price book and the printers' default owners.
 //
-// Every path is relative to the mount. The host decides who may call: it
-// takes view_resource on the module's instance before a GET and
+// Every path is relative to the mount. For a person the host decides who may
+// call: it takes view_resource on the module's instance before a GET and
 // operate_resource before anything else, so an operator chooses who reads
 // the reports and who may change the price book by granting those two.
+//
+// Another extension is not a person. The host lets it call any route once an
+// operator approved the call, with no permission asked and as itself, a
+// principal such as sink:queue. So this package decides what such a caller
+// may do: it may read, narrowed as any caller who does not operate the
+// module, and it may PUT /claims. Every other change is refused in one
+// place, where the routes are registered.
 package routes
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -15,8 +23,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/accessapi"
@@ -82,10 +92,40 @@ type Routes struct {
 	who       func(*http.Request) string
 	log       *slog.Logger
 	mux       *http.ServeMux
+
+	mu sync.Mutex
+	// noted is when each caller was last written to the list of people.
+	noted map[string]time.Time
+	// listed is when the server's directory was last read into that list.
+	listed time.Time
 }
 
+// A page asks several routes at once and may ask often. Neither the caller
+// nor the server's directory is written to the list of people for each
+// request: once in this long is enough for a list of names.
+const (
+	noteEvery = 10 * time.Minute
+	listEvery = time.Minute
+)
+
+// due says whether what was last done at `last` is to be done again, and
+// answers the time to note when it was.
+func due(last time.Time, every time.Duration) (time.Time, bool) {
+	now := time.Now()
+
+	return now, last.IsZero() || now.Sub(last) >= every
+}
+
+// claimRoute is the one change a caller that is not a person may make.
+const claimRoute = "PUT /claims"
+
+// noOne stands for a caller the host named nobody for. It is the subject of
+// no print, so such a caller is shown nothing.
+const noOne = "#no-one"
+
 // New returns the routes on a ledger. directory, groupOf and access may be
-// nil. Without access everybody who may call sees the whole ledger.
+// nil. Without access every caller the host names sees the whole ledger,
+// which is for a test: the process always has one.
 func New(store *ledger.Store, printers Printers, directory Directory, settings func() follow.Settings,
 	groupOf groups.Lookup, access Access, log *slog.Logger,
 ) *Routes {
@@ -95,27 +135,40 @@ func New(store *ledger.Store, printers Printers, directory Directory, settings f
 
 	rt := &Routes{
 		store: store, printers: printers, directory: directory, settings: settings, groups: groupOf,
-		access: access, who: routesapi.PrincipalOf, log: log,
+		access: access, who: routesapi.PrincipalOf, log: log, noted: map[string]time.Time{},
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /status", rt.status)
-	mux.HandleFunc("GET /summary", rt.summary)
-	mux.HandleFunc("GET /jobs", rt.jobs)
-	mux.HandleFunc("GET /jobs/{id}", rt.job)
-	mux.HandleFunc("PATCH /jobs/{id}", rt.adjust)
-	mux.HandleFunc("PUT /jobs/{id}/lines/{line}/material", rt.setMaterial)
-	mux.HandleFunc("PUT /claims", rt.claim)
-	mux.HandleFunc("POST /groups/refresh", rt.refreshGroups)
-	mux.HandleFunc("GET /export", rt.export)
-	mux.HandleFunc("GET /filaments", rt.listFilaments)
-	mux.HandleFunc("GET /prices", rt.prices)
-	mux.HandleFunc("POST /prices", rt.addPrice)
-	mux.HandleFunc("DELETE /prices/{id}", rt.retirePrice)
-	mux.HandleFunc("POST /prices/apply", rt.applyPrices)
-	mux.HandleFunc("GET /printers", rt.listPrinters)
-	mux.HandleFunc("PUT /printers/{id}/owner", rt.setOwner)
-	mux.HandleFunc("GET /people", rt.people)
+
+	// Every route is registered here and nowhere else. One that is not a
+	// GET changes the ledger, and is served only to a person who operates
+	// the module, so a route added later cannot forget to ask. The one
+	// exception is named: a claim, which is another extension's to make.
+	handle := func(pattern string, handler http.HandlerFunc) {
+		if !strings.HasPrefix(pattern, http.MethodGet+" ") && pattern != claimRoute {
+			handler = rt.operatorOnly(handler)
+		}
+
+		mux.HandleFunc(pattern, handler)
+	}
+
+	handle("GET /status", rt.status)
+	handle("GET /summary", rt.summary)
+	handle("GET /jobs", rt.jobs)
+	handle("GET /jobs/{id}", rt.job)
+	handle("PATCH /jobs/{id}", rt.adjust)
+	handle("PUT /jobs/{id}/lines/{line}/material", rt.setMaterial)
+	handle(claimRoute, rt.claim)
+	handle("POST /groups/refresh", rt.refreshGroups)
+	handle("GET /export", rt.export)
+	handle("GET /filaments", rt.listFilaments)
+	handle("GET /prices", rt.prices)
+	handle("POST /prices", rt.addPrice)
+	handle("DELETE /prices/{id}", rt.retirePrice)
+	handle("POST /prices/apply", rt.applyPrices)
+	handle("GET /printers", rt.listPrinters)
+	handle("PUT /printers/{id}/owner", rt.setOwner)
+	handle("GET /people", rt.people)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		refuse(w, r, RouteNotFound.
 			New("this module serves no route at "+r.URL.Path).
@@ -144,12 +197,58 @@ func (rt *Routes) WithFilaments(filaments Filaments) *Routes {
 // list of people even on a server whose directory lists nobody.
 func (rt *Routes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if who := rt.who(r); strings.HasPrefix(who, "user:") {
-		if err := rt.store.SeePerson(r.Context(), who, ""); err != nil {
-			rt.log.WarnContext(r.Context(), "the caller could not be recorded", "error", err)
+		rt.mu.Lock()
+		now, again := due(rt.noted[who], noteEvery)
+
+		if again {
+			// Noted before the write, so the requests a page sends together
+			// do not each write the same person.
+			rt.noted[who] = now
+		}
+		rt.mu.Unlock()
+
+		if again {
+			if err := rt.store.SeePerson(r.Context(), who, ""); err != nil {
+				rt.log.WarnContext(r.Context(), "the caller could not be recorded", "error", err)
+
+				// Forgotten again, so the next request tries once more.
+				rt.mu.Lock()
+				if rt.noted[who].Equal(now) {
+					delete(rt.noted, who)
+				}
+				rt.mu.Unlock()
+			}
 		}
 	}
 
 	rt.mux.ServeHTTP(w, r)
+}
+
+// operatorOnly serves a route that changes the ledger only to a person who
+// operates the module.
+//
+// The host asks operate_resource of a person before a change reaches this
+// process, and asks nothing of another extension. So an extension, or any
+// caller that is not a person, is refused here, and a person is asked for
+// once more: the answer costs one question and holds whatever the host did.
+func (rt *Routes) operatorOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Only the kind of caller is asked here, not the shape of its name:
+		// the host named it.
+		if !strings.HasPrefix(rt.who(r), personPrefix) {
+			refuse(w, r, PeopleOnly.New("this change is a person's to make, and the caller is not one"))
+
+			return
+		}
+
+		if _, restricted := rt.own(r); restricted {
+			refuse(w, r, OperatorOnly.New("this change is for a person who operates the module"))
+
+			return
+		}
+
+		next(w, r)
+	}
 }
 
 // own answers the one person whose prints the caller may see, and false for
@@ -159,9 +258,16 @@ func (rt *Routes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // whole ledger, with everybody's, is for a person who may also operate this
 // module: the one who keeps the price book and reassigns prints. When the
 // host cannot say, the caller is shown their own only, which leaks nothing.
+//
+// A caller the host named nobody for did not come through the host. It is
+// answered noOne, whose prints are none.
 func (rt *Routes) own(r *http.Request) (string, bool) {
 	who := rt.who(r)
-	if rt.access == nil || who == "" {
+	if who == "" {
+		return noOne, true
+	}
+
+	if rt.access == nil {
 		return "", false
 	}
 
@@ -204,7 +310,7 @@ func (rt *Routes) scoped(w http.ResponseWriter, r *http.Request) (ledger.Filter,
 	}
 
 	if who, restricted := rt.own(r); restricted {
-		f.Subject = &who
+		f.Subject, f.Nothing = &who, who == noOne
 	}
 
 	return f, true
@@ -239,6 +345,7 @@ func filter(w http.ResponseWriter, r *http.Request) (ledger.Filter, bool) {
 	f.ChargeTo = charge.Target(q.Get("charge_to"))
 	f.OnlyFailed = q.Get("failed") == "true"
 	f.OpenToo = q.Get("open") == "true"
+	f.OpenOnly = q.Get("open") == "only"
 
 	for name, into := range map[string]*int{"limit": &f.Limit, "offset": &f.Offset} {
 		if text := q.Get(name); text != "" {
@@ -345,32 +452,13 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pending, err := rt.count(r.Context(), ledger.Filter{Review: charge.ReviewPending})
+	// Counted by queries of their own, each on an index that holds only
+	// what it counts. The page asks for the status every time it opens.
+	left, err := rt.store.Outstanding(r.Context())
 	if err != nil {
 		rt.fail(w, r, err)
 
 		return
-	}
-
-	nobody := ""
-
-	unassigned, err := rt.count(r.Context(), ledger.Filter{Subject: &nobody, ChargeTo: charge.TargetUser})
-	if err != nil {
-		rt.fail(w, r, err)
-
-		return
-	}
-
-	all, err := rt.store.Summary(r.Context(), ledger.ByMaterial, ledger.Filter{})
-	if err != nil {
-		rt.fail(w, r, err)
-
-		return
-	}
-
-	unpriced := 0.0
-	for _, row := range all {
-		unpriced += row.UnpricedGrams
 	}
 
 	// The material types with a line no rule priced: the type prices to
@@ -393,17 +481,10 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) {
 		"principal":         rt.who(r),
 		"sees_all":          true,
 		"price_rules":       len(book),
-		"unpriced_grams":    unpriced,
-		"pending_review":    pending,
-		"unassigned_prints": unassigned,
+		"unpriced_grams":    left.UnpricedGrams,
+		"pending_review":    left.PendingReview,
+		"unassigned_prints": left.Unassigned,
 	})
-}
-
-func (rt *Routes) count(ctx context.Context, f ledger.Filter) (int, error) {
-	f.Limit = 1
-	_, total, err := rt.store.Jobs(ctx, f)
-
-	return total, err
 }
 
 func (rt *Routes) summary(w http.ResponseWriter, r *http.Request) {
@@ -462,7 +543,22 @@ func (rt *Routes) jobs(w http.ResponseWriter, r *http.Request) {
 		f.Limit = 100
 	}
 
-	jobs, total, err := rt.store.Jobs(r.Context(), f)
+	var (
+		jobs  []ledger.Job
+		total int
+		err   error
+	)
+
+	// The prints on the bed are few and are asked for often, by the line on
+	// every printer's card. They are read without counting anything: the
+	// total is how many were answered.
+	if f.OpenOnly {
+		jobs, err = rt.store.Page(r.Context(), f)
+		total = len(jobs)
+	} else {
+		jobs, total, err = rt.store.Jobs(r.Context(), f)
+	}
+
 	if err != nil {
 		rt.fail(w, r, err)
 
@@ -494,7 +590,7 @@ func (rt *Routes) job(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Somebody else's print reads as no print, so its id tells nothing.
-	if who, restricted := rt.own(r); restricted && j.Subject != who {
+	if who, restricted := rt.own(r); restricted && (who == noOne || j.Subject != who) {
 		refuse(w, r, JobNotFound.New("no print "+id).With(fault.StringParam("job_id", id)))
 
 		return
@@ -551,6 +647,26 @@ func (rt *Routes) adjust(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !isText(body.Note, maxNote) {
+		invalid(w, r, "note", "write at most 500 characters, with no line break or other control character")
+
+		return
+	}
+
+	// Nobody, or a person as the host names one. Anything else would be
+	// counted in a report under a name that is no person's, such as the
+	// overhead's own key.
+	if body.Subject != nil {
+		subject := strings.TrimSpace(*body.Subject)
+		if subject != "" && !isPerson(subject) {
+			invalid(w, r, "subject", "write the person's subject, such as user:ana, or nothing for nobody")
+
+			return
+		}
+
+		body.Subject = &subject
+	}
+
 	change := ledger.Change{Subject: body.Subject, Resolve: body.Resolve, Note: body.Note}
 
 	// A print reassigned to another person takes that person's group.
@@ -595,10 +711,17 @@ func (rt *Routes) adjust(w http.ResponseWriter, r *http.Request) {
 // the person who queued the file is charged instead.
 //
 // The print is named by its job id, by the command that started it, or by
-// its printer, which claims the next print there. A print that has already
-// ended is reassigned at once, unless the audit trail named a person for it
-// or an administrator already assigned it. Otherwise the claim waits for the
-// print to end.
+// its printer, which claims the next print there. A print that ended within
+// the last day is reassigned at once, unless the audit trail named a person
+// for it or an administrator already assigned it. An older one is left as it
+// is: the ledger of last month is not a program's to rewrite. Otherwise the
+// claim waits for the print to end.
+//
+// This is the one change the host lets another extension make with nothing
+// asked, so everything it stores is held to a shape and to a number: the
+// person is a subject the host could have given, the print's name is an id,
+// and only so many claims wait at once. The person is listed among the
+// people when the claim is used on a print, and not before.
 func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Subject   string `json:"subject"`
@@ -612,19 +735,25 @@ func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	subject := strings.TrimSpace(body.Subject)
-	if !charge.IsPerson(subject) {
+	if !isPerson(subject) {
 		invalid(w, r, "subject", "write the person's subject, such as user:ana")
 
 		return
 	}
 
-	kind, key, named := ledger.ClaimKind(""), "", 0
+	kind, key, field, named := ledger.ClaimKind(""), "", "", 0
 
-	for k, v := range map[ledger.ClaimKind]string{
-		ledger.ClaimJob: body.JobID, ledger.ClaimCommand: body.CommandID, ledger.ClaimDevice: body.DeviceID,
+	for _, by := range []struct {
+		kind  ledger.ClaimKind
+		field string
+		value string
+	}{
+		{ledger.ClaimJob, "job_id", body.JobID},
+		{ledger.ClaimCommand, "command_id", body.CommandID},
+		{ledger.ClaimDevice, "device_id", body.DeviceID},
 	} {
-		if v != "" {
-			kind, key = k, v
+		if by.value != "" {
+			kind, key, field = by.kind, by.value, by.field
 			named++
 		}
 	}
@@ -635,13 +764,13 @@ func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, by := r.Context(), rt.who(r)
-
-	if err := rt.store.SeePerson(ctx, subject, ""); err != nil {
-		rt.fail(w, r, err)
+	if !isKey(key) {
+		invalid(w, r, field, "write an id of letters, digits and . _ : -, 128 characters at most")
 
 		return
 	}
+
+	ctx, by := r.Context(), rt.who(r)
 
 	jobID, settled, err := rt.settledFor(ctx, kind, key)
 	if err != nil {
@@ -651,13 +780,16 @@ func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !settled {
-		if err = rt.store.PutClaim(ctx, kind, key, subject, by); err != nil {
+		err = rt.store.PutClaim(ctx, kind, key, subject, by)
+
+		switch {
+		case errors.Is(err, ledger.ErrTooManyClaims):
+			refuse(w, r, TooManyClaims.New("as many claims as the module keeps are waiting for their prints"))
+		case err != nil:
 			rt.fail(w, r, err)
-
-			return
+		default:
+			answer(w, http.StatusOK, map[string]any{"applied": false, "pending": true})
 		}
-
-		answer(w, http.StatusOK, map[string]any{"applied": false, "pending": true})
 
 		return
 	}
@@ -670,9 +802,9 @@ func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A person the audit trail named, or one an administrator chose, is not
-	// overwritten by a program's word.
-	if job.Attribution == charge.SourceManual ||
-		(job.Attribution == charge.SourceAudit && charge.IsPerson(job.Subject)) {
+	// overwritten by a program's word. Nor is a print that ended more than a
+	// day ago.
+	if !rt.store.Claimable(job) {
 		answer(w, http.StatusOK, map[string]any{"applied": false, "pending": false, "job_id": jobID})
 
 		return
@@ -687,6 +819,11 @@ func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 		rt.fail(w, r, err)
 
 		return
+	}
+
+	// The claim is used, so the person is one the ledger now names.
+	if err = rt.store.SeePerson(ctx, subject, ""); err != nil {
+		rt.log.WarnContext(ctx, "the person a print was claimed for could not be listed", "error", err)
 	}
 
 	answer(w, http.StatusOK, map[string]any{"applied": true, "pending": false, "job_id": jobID})
@@ -726,6 +863,12 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !named(w, r, &body.Color, map[string]*string{
+		"material_uuid": &body.MaterialUUID, "brand": &body.Brand, "name": &body.Name,
+	}) {
+		return
+	}
+
 	id, text := r.PathValue("id"), r.PathValue("line")
 
 	line, err := strconv.ParseInt(text, 10, 64)
@@ -736,8 +879,7 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = rt.store.SetLineMaterial(r.Context(), id, line, ledger.Filament{
-		MaterialUUID: strings.TrimSpace(body.MaterialUUID), Brand: strings.TrimSpace(body.Brand),
-		Name: strings.TrimSpace(body.Name), Color: strings.TrimSpace(body.Color),
+		MaterialUUID: body.MaterialUUID, Brand: body.Brand, Name: body.Name, Color: body.Color,
 	}, rt.who(r), rt.settings().Currency)
 
 	switch {
@@ -818,7 +960,11 @@ func (rt *Routes) listFilaments(w http.ResponseWriter, r *http.Request) {
 	out := []filamentBody{}
 	available := false
 
-	if rt.filaments != nil {
+	// The stock is for whoever writes the prices. A person who sees only
+	// their own prints is answered none of it.
+	_, restricted := rt.own(r)
+
+	if rt.filaments != nil && !restricted {
 		var held []spools.Filament
 
 		if held, available = rt.filaments.Filaments(r.Context()); available {
@@ -837,7 +983,11 @@ func (rt *Routes) listFilaments(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Routes) prices(w http.ResponseWriter, r *http.Request) {
-	rules, err := rt.store.Rules(r.Context(), r.URL.Query().Get("retired") == "true")
+	// The prices in force are what a person's own prints were costed by.
+	// Who wrote each, and the prices of the past, are the administrator's.
+	_, restricted := rt.own(r)
+
+	rules, err := rt.store.Rules(r.Context(), r.URL.Query().Get("retired") == "true" && !restricted)
 	if err != nil {
 		rt.fail(w, r, err)
 
@@ -845,8 +995,14 @@ func (rt *Routes) prices(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := make([]ruleBody, 0, len(rules))
+
 	for _, rule := range rules {
-		out = append(out, ruleOf(rule))
+		body := ruleOf(rule)
+		if restricted {
+			body.CreatedBy = ""
+		}
+
+		out = append(out, body)
 	}
 
 	answer(w, http.StatusOK, map[string]any{"currency": rt.settings().Currency, "rules": out})
@@ -868,18 +1024,30 @@ func (rt *Routes) addPrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if body.MicrosPerKg == nil || *body.MicrosPerKg < 0 {
-		invalid(w, r, "micros_per_kg", "write the price of one kilogram in millionths of the currency unit, zero or more")
+	// A price is kept per gram in whole micros, so one below a thousand
+	// micros a kilogram would be kept as nothing. It is refused and not
+	// rounded to free. Zero itself is a price: the filament is free. The
+	// ceiling keeps the cost of the heaviest line a number that still adds.
+	if body.MicrosPerKg == nil || *body.MicrosPerKg < 0 || *body.MicrosPerKg > pricing.MaxMicrosPerKg ||
+		(*body.MicrosPerKg > 0 && *body.MicrosPerKg < pricing.MinMicrosPerKg) {
+		invalid(w, r, "micros_per_kg",
+			"write the price of one kilogram in millionths of the currency unit: zero, or from 1000 to 1000000000000")
 
 		return
 	}
 
+	if !named(w, r, &body.Color, map[string]*string{
+		"material_uuid": &body.MaterialUUID, "brand": &body.Brand, "name": &body.Name,
+		"type": &body.Type, "filament_source": &body.FilamentSource,
+	}) {
+		return
+	}
+
 	rule, err := rt.store.AddRule(r.Context(), pricing.Rule{
-		MaterialUUID: strings.TrimSpace(body.MaterialUUID), Brand: strings.TrimSpace(body.Brand),
-		Name: strings.TrimSpace(body.Name), Color: strings.TrimSpace(body.Color),
-		Type:          strings.ToUpper(strings.TrimSpace(body.Type)),
+		MaterialUUID: body.MaterialUUID, Brand: body.Brand, Name: body.Name, Color: body.Color,
+		Type:          strings.ToUpper(body.Type),
 		MicrosPerGram: *body.MicrosPerKg / gramsPerKilogram,
-	}, rt.who(r), strings.TrimSpace(body.FilamentSource))
+	}, rt.who(r), body.FilamentSource)
 	if err != nil {
 		rt.fail(w, r, err)
 
@@ -945,12 +1113,27 @@ func (rt *Routes) listPrinters(w http.ResponseWriter, r *http.Request) {
 	fleet := rt.printers.Printers()
 	out := make([]printerBody, 0, len(fleet))
 
-	// Who a printer's prints default to is the administrator's to see.
-	if _, restricted := rt.own(r); restricted {
+	// Who a printer's prints default to is the administrator's to see, and
+	// so is the fleet. A person who sees only their own prints is answered
+	// the printers those were made on.
+	var mine map[string]bool
+
+	who, restricted := rt.own(r)
+	if restricted {
 		owners = nil
+
+		if mine, err = rt.store.DevicesOf(r.Context(), who); err != nil {
+			rt.fail(w, r, err)
+
+			return
+		}
 	}
 
 	for _, p := range fleet {
+		if restricted && !mine[p.ID] {
+			continue
+		}
+
 		out = append(out, printerBody{
 			ID: p.ID, Name: p.Name, Model: p.Model, Connected: p.Connected, DefaultOwner: owners[p.ID],
 		})
@@ -969,8 +1152,23 @@ func (rt *Routes) setOwner(w http.ResponseWriter, r *http.Request) {
 	}
 
 	subject := strings.TrimSpace(body.Subject)
+	if subject != "" && !isPerson(subject) {
+		invalid(w, r, "subject", "write the person's subject, such as user:ana, or nothing for no default owner")
 
-	if err := rt.store.SetPrinterDefault(r.Context(), r.PathValue("id"), subject, rt.who(r)); err != nil {
+		return
+	}
+
+	// Only a printer the module follows has an owner. Any other id would be
+	// a row nothing ever reads.
+	id := r.PathValue("id")
+
+	if !slices.ContainsFunc(rt.printers.Printers(), func(p follow.Printer) bool { return p.ID == id }) {
+		refuse(w, r, PrinterNotFound.New("no printer "+id).With(fault.StringParam("device_id", id)))
+
+		return
+	}
+
+	if err := rt.store.SetPrinterDefault(r.Context(), id, subject, rt.who(r)); err != nil {
 		rt.fail(w, r, err)
 
 		return
@@ -986,7 +1184,21 @@ func (rt *Routes) setOwner(w http.ResponseWriter, r *http.Request) {
 func (rt *Routes) people(w http.ResponseWriter, r *http.Request) {
 	who, restricted := rt.own(r)
 
+	again := false
+
 	if rt.directory != nil && !restricted {
+		rt.mu.Lock()
+
+		var now time.Time
+		if now, again = due(rt.listed, listEvery); again {
+			// Noted before the read, so requests that arrive together do
+			// not each ask the server.
+			rt.listed = now
+		}
+		rt.mu.Unlock()
+	}
+
+	if again {
 		// A server that signs people in through an identity provider, or one
 		// that did not grant list_people, refuses or lists nobody. The people
 		// the module has seen itself are still answered.
@@ -1030,59 +1242,97 @@ func (rt *Routes) people(w http.ResponseWriter, r *http.Request) {
 	answer(w, http.StatusOK, map[string]any{"people": out})
 }
 
+// The export is answered a page of prints at a time. The host holds a whole
+// answer in memory and turns one over a mebibyte into a failure with no
+// body, so a ledger of any size is read as pages that each fit.
+const (
+	// exportPage is how many prints one page of the export holds, when the
+	// caller names no fewer.
+	exportPage = ledger.MaxPage
+	// exportBytes is the most one page may weigh. It leaves room under the
+	// host's bound for the answer's headers.
+	exportBytes = routesapi.MaxModuleBody - 64<<10
+)
+
 // export answers the filter's prints as CSV, one row per usage line and one
 // for a print whose usage is unknown, for a spreadsheet or a finance system.
+//
+// offset and limit page by print, newest first. The heading row is written
+// on the first page only, so the pages put end to end are one file. A page
+// with no rows after the first says the export is whole. Nothing is counted:
+// a caller reads on until a page comes back empty.
 func (rt *Routes) export(w http.ResponseWriter, r *http.Request) {
 	f, ok := rt.scoped(w, r)
 	if !ok {
 		return
 	}
 
-	f.Limit, f.Offset = ledger.MaxPage, 0
+	if f.Limit == 0 || f.Limit > exportPage {
+		f.Limit = exportPage
+	}
+
+	// The export is of settled prints, as it always was.
+	f.OpenToo, f.OpenOnly = false, false
+
+	jobs, err := rt.store.Page(r.Context(), f)
+	if err != nil {
+		rt.fail(w, r, err)
+
+		return
+	}
+
+	var page bytes.Buffer
+
+	out := csv.NewWriter(&page)
+
+	if f.Offset == 0 {
+		_ = out.Write([]string{
+			"job_id", "ended", "printer", "file", "outcome", "person", "attribution", "charge_to", "review",
+			"tool", "material", "source", "mm", "grams", "price_per_kg", "cost", "currency", "brand", "product", "group", "color", "spool",
+		})
+	}
+
+	for _, j := range jobs {
+		writeJob(out, j)
+	}
+
+	out.Flush()
+
+	// Said as a refusal the caller can act on, and not left to the host to
+	// turn into a failure that says nothing.
+	if page.Len() > exportBytes {
+		refuse(w, r, PageTooLarge.
+			New("these "+strconv.Itoa(len(jobs))+" prints do not fit one answer").
+			With(fault.IntParam("limit", int64(f.Limit))))
+
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="filament-usage.csv"`)
 
-	out := csv.NewWriter(w)
-	defer out.Flush()
-
-	_ = out.Write([]string{
-		"job_id", "ended", "printer", "file", "outcome", "person", "attribution", "charge_to", "review",
-		"tool", "material", "source", "mm", "grams", "price_per_kg", "cost", "currency", "brand", "product", "group", "color", "spool",
-	})
-
-	for {
-		jobs, total, err := rt.store.Jobs(r.Context(), f)
-		if err != nil {
-			rt.log.ErrorContext(r.Context(), "the export stopped", "error", err)
-
-			return
-		}
-
-		for _, j := range jobs {
-			writeJob(out, j)
-		}
-
-		f.Offset += len(jobs)
-		if len(jobs) == 0 || f.Offset >= total {
-			return
-		}
-	}
+	_, _ = w.Write(page.Bytes())
 }
 
+// writeJob writes one print's rows. Every cell that carries another party's
+// words is made safe for a spreadsheet. The times and the numbers are this
+// module's own writing and are left as they are, so a negative number stays
+// a number.
 func writeJob(out *csv.Writer, j ledger.Job) {
 	ended := ""
 	if j.Ended != nil {
 		ended = j.Ended.UTC().Format(time.RFC3339)
 	}
 
+	safe := spreadsheetSafe
+
 	head := []string{
-		j.JobID, ended, j.DeviceName, j.DisplayName, j.Outcome, j.Subject,
-		string(j.Attribution), string(j.ChargeTo), string(j.Review),
+		safe(j.JobID), ended, safe(j.DeviceName), safe(j.DisplayName), safe(j.Outcome), safe(j.Subject),
+		safe(string(j.Attribution)), safe(string(j.ChargeTo)), safe(string(j.Review)),
 	}
 
 	if len(j.Lines) == 0 {
-		_ = out.Write(append(head, "", "", "", "", "", "", "", "", "", "", j.GroupName, "", ""))
+		_ = out.Write(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", ""))
 
 		return
 	}
@@ -1095,9 +1345,9 @@ func writeJob(out *csv.Writer, j ledger.Job) {
 		}
 
 		_ = out.Write(append(head[:len(head):len(head)],
-			l.Tool, l.Material, string(l.Source),
+			safe(l.Tool), safe(l.Material), safe(string(l.Source)),
 			strconv.FormatFloat(l.MM, 'f', 1, 64), strconv.FormatFloat(l.Grams, 'f', 2, 64),
-			price, cost, l.Currency, l.Brand, l.Name, j.GroupName, l.Color, l.SpoolID))
+			price, cost, safe(l.Currency), safe(l.Brand), safe(l.Name), safe(j.GroupName), safe(l.Color), safe(l.SpoolID)))
 	}
 }
 

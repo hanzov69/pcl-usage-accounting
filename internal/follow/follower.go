@@ -37,11 +37,18 @@ const cursorKey = "stream.cursor"
 const userKind = "user"
 
 // The wait before the follower subscribes again after the stream failed. It
-// doubles after each failure up to the ceiling.
+// doubles after each failure up to the ceiling, and starts over once a window
+// of the stream has been applied.
 const (
 	firstRetry = time.Second
 	lastRetry  = 30 * time.Second
 )
+
+// windowMS is the window the host is asked to gather the stream into. The
+// host's own default is a fifth of a second, which is five windows to apply
+// every second for as long as any printer reports. Nothing here is drawn
+// live, and a print is entered two seconds later at most.
+const windowMS = 2000
 
 // Devices is the part of the host's device door the follower reads.
 type Devices interface {
@@ -64,6 +71,13 @@ type Spools interface {
 // spoolWait is how long the spool extension is given to finish counting a
 // print it has answered nothing for yet, before it is asked once more.
 const spoolWait = 2 * time.Second
+
+// meterSaveEvery is how often a printing machine's meters are written to the
+// store. A printer reports its odometers about once a second, and a write for
+// each is steady load on the database for nothing: the meters are held in
+// memory, and a process that restarts reads the last ones written and counts
+// on from their readings, so what was fed in between is not lost.
+const meterSaveEvery = 30 * time.Second
 
 // Subscribe opens the host's event stream, as busapi.Subscribe does on the
 // session.
@@ -104,7 +118,9 @@ type Follower struct {
 	files     Files
 	spools    Spools
 	// pause waits between the two questions put to the spool extension.
-	pause  func(context.Context)
+	pause func(context.Context)
+	// wait waits before the stream is subscribed to again.
+	wait   func(context.Context, time.Duration)
 	notify func(context.Context, Recorded)
 	log    *slog.Logger
 
@@ -113,6 +129,12 @@ type Follower struct {
 	// meters is each printing machine's meters by tool, read from the store
 	// the first time the machine is touched.
 	meters map[string]map[string]*ledger.Meter
+	// saved is when each machine's meters were last written to the store.
+	saved map[string]time.Time
+	now   func() time.Time
+	// cursor is the place in the stream last written to the store. Only the
+	// follower's own goroutine reads and writes it.
+	cursor string
 }
 
 // New returns a follower that has read nothing yet. groupOf answers the
@@ -148,10 +170,18 @@ func NewWithSpools(devices Devices, subscribe Subscribe, store *ledger.Store, se
 			case <-time.After(spoolWait):
 			}
 		},
+		wait: func(ctx context.Context, d time.Duration) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(d):
+			}
+		},
 		notify:   notify,
 		log:      log,
 		printers: map[string]deviceapi.Device{},
 		meters:   map[string]map[string]*ledger.Meter{},
+		saved:    map[string]time.Time{},
+		now:      time.Now,
 	}
 }
 
@@ -200,17 +230,22 @@ func (f *Follower) Printers() []Printer {
 // is what lets a print that ended while this process was down still be
 // entered.
 func (f *Follower) Run(ctx context.Context) {
-	params := busapi.SubscribeParams{Types: []string{
+	params := busapi.SubscribeParams{IntervalMS: windowMS, Types: []string{
 		event.TypeDeviceTelemetrySampled, event.TypeDevicePresenceChanged, event.TypeDeviceRecordChanged,
 		event.TypeDeviceJobStarted, event.TypeDeviceJobSettled, event.TypeDeviceCommandAuthorized,
 		event.TypeDeviceTransferStarted,
 	}}
 
 	for wait := firstRetry; ; {
-		read := false
+		// read says a window arrived, and applied that one was applied. Only
+		// the second starts the wait over: a stream whose every window fails,
+		// on a database that refuses a write, is otherwise subscribed to
+		// again each second for as long as it fails.
+		read, applied := false, false
 
 		cursor, err := f.store.Value(ctx, cursorKey)
 		if err == nil {
+			f.cursor = cursor
 			err = f.reload(ctx)
 		}
 
@@ -220,30 +255,38 @@ func (f *Follower) Run(ctx context.Context) {
 				w.Resync = w.Resync || !read
 				read = true
 
-				return f.window(ctx, w)
+				if failed := f.window(ctx, w); failed != nil {
+					return failed
+				}
+
+				applied = true
+
+				return nil
 			})
 		}
 
-		if read {
+		if applied {
 			wait = firstRetry
 		}
 
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
-			f.log.WarnContext(ctx, "the printers could not be followed, trying again", "error", err, "wait", wait)
 		}
 
-		select {
-		case <-ctx.Done():
+		f.log.WarnContext(ctx, "the printers could not be followed, trying again", "error", err, "wait", wait)
+		f.wait(ctx, wait)
+
+		if ctx.Err() != nil {
 			return
-		case <-time.After(wait):
 		}
 
 		wait = min(wait+wait, lastRetry)
 	}
 }
+
+// SetWait replaces the wait before the stream is subscribed to again, for a
+// test that should not sleep.
+func (f *Follower) SetWait(wait func(context.Context, time.Duration)) { f.wait = wait }
 
 // reload reads every printer again and brings the meters up to what each
 // reports now.
@@ -301,10 +344,14 @@ func (f *Follower) window(ctx context.Context, w busapi.Window) error {
 		}
 	}
 
-	if w.Cursor != "" {
+	// A window that holds only telemetry carries the cursor of the one
+	// before it, which is already stored.
+	if w.Cursor != "" && w.Cursor != f.cursor {
 		if err := f.store.SetValue(ctx, cursorKey, w.Cursor); err != nil {
 			return err
 		}
+
+		f.cursor = w.Cursor
 	}
 
 	return nil
@@ -588,6 +635,11 @@ func (f *Follower) meter(ctx context.Context, deviceID string) error {
 	tree := connectorapi.ReadTools(f.printers[deviceID].State)
 	f.mu.Unlock()
 
+	// A meter that is new, or whose odometer started again, is written at
+	// once: the next reading is measured against it. One that only counted
+	// on is written when the machine's meters are next due.
+	moved, due := false, false
+
 	for id, tool := range tree.Tools {
 		if !metered(tool) {
 			continue
@@ -601,19 +653,50 @@ func (f *Follower) meter(ctx context.Context, deviceID string) error {
 			// print. What it fed before is not known.
 			m = &ledger.Meter{DeviceID: deviceID, Tool: string(id), JobID: jobID, Meter: usage.Start(reading)}
 			held[string(id)] = m
-		} else {
-			before := *m
-			m.Add(reading)
+			moved, due = true, true
 
-			if before.MM == m.MM && same(before.Last, m.Last) {
-				continue
-			}
+			continue
 		}
 
-		if err = f.store.PutMeter(ctx, *m); err != nil {
+		before := *m
+		m.Add(reading)
+
+		if before.MM == m.MM && same(before.Last, m.Last) {
+			continue
+		}
+
+		moved = true
+		if before.MM == m.MM {
+			due = true
+		}
+	}
+
+	if !moved {
+		return nil
+	}
+
+	f.mu.Lock()
+	due = due || f.now().Sub(f.saved[deviceID]) >= meterSaveEvery
+	f.mu.Unlock()
+
+	if !due {
+		return nil
+	}
+
+	return f.saveMeters(ctx, deviceID, held)
+}
+
+// saveMeters writes a machine's meters to the store and notes when.
+func (f *Follower) saveMeters(ctx context.Context, deviceID string, held map[string]*ledger.Meter) error {
+	for _, tool := range slices.Sorted(maps.Keys(held)) {
+		if err := f.store.PutMeter(ctx, *held[tool]); err != nil {
 			return err
 		}
 	}
+
+	f.mu.Lock()
+	f.saved[deviceID] = f.now()
+	f.mu.Unlock()
 
 	return nil
 }
@@ -765,10 +848,21 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 
 	f.mu.Lock()
 	delete(f.meters, deviceID)
+	delete(f.saved, deviceID)
 	f.mu.Unlock()
 
 	if err != nil || !entered {
 		return err
+	}
+
+	// A person another extension claimed the print for is listed from now
+	// on, and not from the moment of the claim: a claim alone names nobody
+	// the ledger has to know. The print is entered already, so a failure
+	// here is said and does not stop the stream.
+	if source == charge.SourceExtension && charge.IsPerson(subject) {
+		if seeErr := f.store.SeePerson(ctx, subject, ""); seeErr != nil {
+			f.log.WarnContext(ctx, "the person a print was claimed for could not be listed", "error", seeErr)
+		}
 	}
 
 	recorded.Subject, recorded.ChargeTo = subject, string(target)

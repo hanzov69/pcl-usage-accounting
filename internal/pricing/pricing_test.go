@@ -1,6 +1,7 @@
 package pricing_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
@@ -72,5 +73,46 @@ func TestCost(t *testing.T) {
 
 	if got := pricing.Cost(0, 25_000); got != 0 {
 		t.Fatalf("nothing costs %d", got)
+	}
+}
+
+// TestCostNeverOverflows: a weight or a price far past what is real costs
+// the most a line may, the same on every machine, and never a number that
+// wrapped around.
+func TestCostNeverOverflows(t *testing.T) {
+	for _, c := range []struct {
+		grams float64
+		price int64
+		want  int64
+	}{
+		{1e300, math.MaxInt64, pricing.MaxCostMicros},
+		{100_000, math.MaxInt64, pricing.MaxCostMicros},
+		{-1e300, math.MaxInt64, -pricing.MaxCostMicros},
+		{math.Inf(1), 1, pricing.MaxCostMicros},
+		{math.NaN(), 25_000, 0},
+		{math.Inf(1), 0, 0},
+		// The heaviest line at the highest price is under the ceiling.
+		{100_000, pricing.MaxMicrosPerKg / 1000, 100_000_000_000_000},
+	} {
+		if got := pricing.Cost(c.grams, c.price); got != c.want {
+			t.Errorf("%v g at %d a gram costs %d, want %d", c.grams, c.price, got, c.want)
+		}
+	}
+}
+
+func TestAColorIsANumberOrAPlainName(t *testing.T) {
+	for _, color := range []string{"", "#F8FAF8", "#f8faf8cc", "White", "Galaxy Black", "Blau-Grün 2", "Black (v2)"} {
+		if !pricing.ValidColor(color) {
+			t.Errorf("%q is refused", color)
+		}
+	}
+
+	for _, color := range []string{
+		"#F8FAF", "#F8FAF8C", "#GGGGGG", "#", "red;background:url(//x)", "=1+1", "a\tb", "<b>", "#fff;inset:0",
+		"a name that is far longer than any color is called",
+	} {
+		if pricing.ValidColor(color) {
+			t.Errorf("%q is taken as a color", color)
+		}
 	}
 }

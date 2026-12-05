@@ -10,7 +10,7 @@ name: usage-accounting
 # which is what a module with a process needs. The browser half is declared
 # beside it, as `service.assets`.
 kind: sink
-version: 0.1.0
+version: 0.1.1
 license: OCL v1.1 + Micro v1 + NoSaaS v1 + SWAtt v1
 title: Usage Accounting
 summary: Keeps a ledger of the filament each print used, who printed it and what it cost, with reports per person, group, printer and material. Works alone, and best beside Spool-Sync and Access & Groups.
@@ -27,7 +27,7 @@ platforms:
   - windows_amd64
 
 # The Prusa Connect versions this release runs on, and the calls of the host
-# it makes. 0.1.0-beta.2 is the release it was built and tested against.
+# it makes. 0.1.0-beta.3 is the release it was built and tested against.
 require:
   core: ">=0.1.0-beta.2"
   core-device.list: "*"
@@ -104,7 +104,14 @@ checks:
 list_people: true
 
 # What the module tells other modules: one event for each print entered in
-# the ledger, with who it belongs to, what it consumed and what it cost.
+# the ledger, with who it belongs to, its printer, what it consumed and what
+# it cost.
+#
+# The module publishes nothing until an operator allows it. Once allowed, the
+# server delivers the event to everybody who may view this module, in the
+# browser's event stream as well as to other modules. That is every print's
+# person, grams and cost, to people whose own page shows them only their own
+# prints. Allow it only where that is acceptable.
 events:
   recorded: recorded
 

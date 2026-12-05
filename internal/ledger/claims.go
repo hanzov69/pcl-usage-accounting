@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
 )
 
 // ClaimKind says what a claim's key names.
@@ -30,13 +32,63 @@ const (
 	deviceClaimLead = 6 * time.Hour
 )
 
+// MaxClaims is how many claims may wait for their prints at once. A queue
+// holds a few for each printer. The bound is what keeps a program that may
+// make claims from filling the database with them.
+const MaxClaims = 1000
+
+// ClaimedWithin is how long after a print ended another extension may still
+// say who it was for.
+const ClaimedWithin = 24 * time.Hour
+
+// Claimable says another extension may still say who a settled print was
+// for: the print ended within ClaimedWithin, the audit trail named no person
+// for it, and no administrator assigned it. A program's word does not
+// overwrite a person's, and does not rewrite a ledger already closed.
+func (s *Store) Claimable(j Job) bool {
+	if j.Ended == nil || s.now().Sub(*j.Ended) > ClaimedWithin {
+		return false
+	}
+
+	return j.Attribution != charge.SourceManual &&
+		(j.Attribution != charge.SourceAudit || !charge.IsPerson(j.Subject))
+}
+
+// ErrTooManyClaims reports that MaxClaims claims already wait.
+var ErrTooManyClaims = errors.New("ledger: too many claims are waiting for their prints")
+
 // PutClaim records who another extension says a print belongs to, replacing
 // an earlier claim under the same key, and prunes claims whose print never
-// came.
+// came. It answers ErrTooManyClaims for a new claim when MaxClaims already
+// wait. A claim that replaces one is always taken.
 func (s *Store) PutClaim(ctx context.Context, kind ClaimKind, key, subject, by string) error {
 	now := s.now()
 
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("record the claim on %s %s: %w", kind, key, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err = tx.ExecContext(ctx, `DELETE FROM claims WHERE created_at < $1`, at(now.Add(-claimsKept))); err != nil {
+		return fmt.Errorf("prune old claims: %w", err)
+	}
+
+	var waiting, held int
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = $1 AND key = $2 THEN 1 ELSE 0 END), 0) FROM claims`,
+		string(kind), key).Scan(&waiting, &held)
+	if err != nil {
+		return fmt.Errorf("count the claims: %w", err)
+	}
+
+	if held == 0 && waiting >= MaxClaims {
+		return ErrTooManyClaims
+	}
+
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO claims (kind, key, subject, claimed_by, created_at) VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (kind, key) DO UPDATE SET
 			subject = excluded.subject, claimed_by = excluded.claimed_by, created_at = excluded.created_at`,
@@ -45,8 +97,8 @@ func (s *Store) PutClaim(ctx context.Context, kind ClaimKind, key, subject, by s
 		return fmt.Errorf("record the claim on %s %s: %w", kind, key, err)
 	}
 
-	if _, err = s.db.ExecContext(ctx, `DELETE FROM claims WHERE created_at < $1`, at(now.Add(-claimsKept))); err != nil {
-		return fmt.Errorf("prune old claims: %w", err)
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("record the claim on %s %s: %w", kind, key, err)
 	}
 
 	return nil

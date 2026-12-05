@@ -6,6 +6,7 @@
 import { defineModule } from '@prusa/connect-ui/slots';
 
 import { holdHost } from './host';
+import { forget } from './onbed';
 import Owner from './owner.svelte';
 import Page from './page.svelte';
 import './styles.css';
@@ -15,6 +16,14 @@ export default defineModule((host) => {
   // and from nothing else. The host arrives before any component is mounted,
   // so it is held rather than threaded down.
   holdHost(host);
+  // What the owner line was told belongs to the person who asked.
+  host.signal.addEventListener(
+    'abort',
+    () => {
+      forget(host);
+    },
+    { once: true },
+  );
 
   // host.signal fires when the person who signed in leaves. Every request of
   // host.client ends with it. Pass it to a call that takes a signal, and stop

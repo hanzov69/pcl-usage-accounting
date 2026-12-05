@@ -37,6 +37,11 @@ const (
 	fullProgress      = 100
 )
 
+// MaxGrams is the most one line of a print is taken to weigh. A larger
+// figure is a fault of whatever reported it: a full spool weighs a hundredth
+// of this.
+const MaxGrams = 100_000
+
 // densities are the densities by material type, in g/cm³.
 //
 //nolint:gochecknoglobals,mnd // a fixed table, read-only: the numbers are the table.
@@ -170,16 +175,35 @@ type Line struct {
 // Resolve answers the usage lines of a print from the best source it has.
 // It answers none when nothing is known, which the ledger records as a print
 // with unknown usage and not as a print that used nothing.
+//
+// No line weighs more than MaxGrams, whatever the printer or the slicer
+// said.
 func Resolve(p Print) []Line {
-	if lines := fromOdometers(p.Tools); len(lines) > 0 {
-		return lines
+	lines := fromOdometers(p.Tools)
+
+	switch {
+	case len(lines) > 0:
+	case p.TotalKnown && p.TotalMM > 0:
+		lines = fromTotal(p)
+	default:
+		lines = fromEstimates(p)
 	}
 
-	if p.TotalKnown && p.TotalMM > 0 {
-		return fromTotal(p)
+	for i := range lines {
+		lines[i].Grams = Bounded(lines[i].Grams)
 	}
 
-	return fromEstimates(p)
+	return lines
+}
+
+// Bounded is a weight held between nothing and MaxGrams. A weight that is
+// not a number reads as nothing.
+func Bounded(grams float64) float64 {
+	if math.IsNaN(grams) || grams < 0 {
+		return 0
+	}
+
+	return math.Min(grams, MaxGrams)
 }
 
 func fromOdometers(tools []Tool) []Line {

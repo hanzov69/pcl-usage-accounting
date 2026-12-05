@@ -258,9 +258,16 @@
       : `${t(`usage-accounting.color.${plain}`)} ${color.toUpperCase()}`;
   };
 
-  /** The #RRGGBB of a color that is one, to draw as a swatch, and empty for a name or for none. */
+  /**
+   * The color number of a color that is one, to draw as a swatch, and empty
+   * for a name or for none. The value goes into a style, so only # and six
+   * or eight hexadecimal digits pass: text that merely begins with # could
+   * carry a style of its own.
+   */
   const swatchOf = (color: string | undefined): string =>
-    color?.startsWith('#') ? color : '';
+    color !== undefined && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(color)
+      ? color
+      : '';
 
   /** A filament as one name: its maker, product line, color and material. */
   const filamentLabel = (f: {

@@ -40,6 +40,14 @@ type directory struct {
 
 func (d directory) People(context.Context) ([]accessapi.Person, error) { return d.people, d.err }
 
+// principal reads who a test says is calling. The host puts the caller in
+// the request's context, which only the host can do.
+func principal(r *http.Request) string { return r.Header.Get("Test-Principal") }
+
+// operator is who call asks as: a person, and with no gate one who operates
+// the module.
+const operator = "user:admin"
+
 // served is the routes on a fresh ledger holding two settled prints and one
 // on the bed.
 func served(t *testing.T, db *sql.DB, people routes.Directory) (http.Handler, *ledger.Store) {
@@ -93,15 +101,27 @@ func served(t *testing.T, db *sql.DB, people routes.Directory) (http.Handler, *l
 		},
 		nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler.PrincipalFrom(principal)
 
 	return handler, store
 }
 
+// call makes a request as the operator.
 func call(t *testing.T, h http.Handler, method, target, body string, into any) *httptest.ResponseRecorder {
 	t.Helper()
 
+	return callAs(t, h, operator, method, target, body, into)
+}
+
+// callAs makes the call the host would make for one caller: a person, or
+// another extension under its own principal.
+func callAs(t *testing.T, h http.Handler, who, method, target, body string, into any) *httptest.ResponseRecorder {
+	t.Helper()
+
 	recorder := httptest.NewRecorder()
-	h.ServeHTTP(recorder, httptest.NewRequest(method, target, strings.NewReader(body)))
+	request := httptest.NewRequest(method, target, strings.NewReader(body))
+	request.Header.Set("Test-Principal", who)
+	h.ServeHTTP(recorder, request)
 
 	if into != nil {
 		if err := json.Unmarshal(recorder.Body.Bytes(), into); err != nil {
@@ -339,19 +359,21 @@ func TestPrintersAndPeople(t *testing.T) {
 
 		call(t, h, http.MethodGet, "/people", "", &people)
 
-		// The directory's person with their name, and the default owner the
-		// module only knows by subject.
-		if len(people.People) != 2 || people.People[0].Subject != "user:lab" || people.People[1].Name != "Ana Ng" {
+		// The caller and the default owner, whom the module only knows by
+		// subject, and the directory's person with their name.
+		if len(people.People) != 3 || people.People[0].Subject != operator || people.People[1].Subject != "user:lab" ||
+			people.People[2].Name != "Ana Ng" {
 			t.Errorf("the people read %+v", people)
 		}
 
 		// A server that lists nobody still answers the people seen.
 		quiet := routes.New(store, fleet{}, directory{err: errors.New("the server lists nobody")},
 			func() follow.Settings { return follow.Settings{} }, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		quiet.PrincipalFrom(principal)
 
 		call(t, quiet, http.MethodGet, "/people", "", &people)
 
-		if len(people.People) != 2 {
+		if len(people.People) != 3 {
 			t.Errorf("without a directory the people read %+v", people)
 		}
 	})
@@ -563,18 +585,7 @@ func (gate) Check(_ context.Context, p accessapi.CheckParams) (accessapi.Decisio
 func as(t *testing.T, h http.Handler, who, target string, into any) *httptest.ResponseRecorder {
 	t.Helper()
 
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, target, nil)
-	request.Header.Set("Test-Principal", who)
-	h.ServeHTTP(recorder, request)
-
-	if into != nil {
-		if err := json.Unmarshal(recorder.Body.Bytes(), into); err != nil {
-			t.Fatalf("GET %s as %s answered %d and not JSON: %v", target, who, recorder.Code, err)
-		}
-	}
-
-	return recorder
+	return callAs(t, h, who, http.MethodGet, target, "", into)
 }
 
 func TestAPersonSeesTheirOwnPrintsAndAnAdministratorSeesAll(t *testing.T) {
@@ -583,7 +594,7 @@ func TestAPersonSeesTheirOwnPrintsAndAnAdministratorSeesAll(t *testing.T) {
 		h := routes.New(store, fleet{{ID: "p1", Name: "Left"}}, nil,
 			func() follow.Settings { return follow.Settings{Currency: "EUR"} }, nil, gate{},
 			slog.New(slog.NewTextHandler(io.Discard, nil)))
-		h.PrincipalFrom(func(r *http.Request) string { return r.Header.Get("Test-Principal") })
+		h.PrincipalFrom(principal)
 
 		if err := store.SetPrinterDefault(context.Background(), "p1", "user:lab", "user:admin"); err != nil {
 			t.Fatal(err)
@@ -706,6 +717,7 @@ func TestAPriceIsWrittenForAFilamentTheSpoolExtensionHolds(t *testing.T) {
 
 		h := routes.New(store, fleet{}, nil, func() follow.Settings { return follow.Settings{Currency: "EUR"} }, nil, nil,
 			slog.New(slog.NewTextHandler(io.Discard, nil))).WithFilaments(held{there: true})
+		h.PrincipalFrom(principal)
 
 		call(t, h, http.MethodGet, "/filaments", "", &listing)
 

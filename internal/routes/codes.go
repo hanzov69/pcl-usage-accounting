@@ -85,6 +85,46 @@ var (
 		fault.ShowDetail,
 		"rule_id",
 	))
+	// PrinterNotFound is a printer the module does not follow.
+	PrinterNotFound = fault.Register(faultDomain, "PRINTER_NOT_FOUND", http.StatusNotFound, fault.Document(
+		"The module follows no printer with that id",
+		"List the printers and use an id the listing answers.",
+		fault.RetryNever,
+		fault.ShowDetail,
+		"device_id",
+	))
+	// PeopleOnly is a change asked by a caller that is not a person, such as
+	// another extension. An extension may read, and it may claim a print.
+	PeopleOnly = fault.Register(faultDomain, "PEOPLE_ONLY", http.StatusForbidden, fault.Document(
+		"Only a person may make this change",
+		"An extension may read the ledger and may say who a print is for with PUT /claims. Every other change is made by a person who operates the module.",
+		fault.RetryNever,
+		fault.ShowDetail,
+	))
+	// OperatorOnly is a change asked by a person who sees only their own
+	// prints.
+	OperatorOnly = fault.Register(faultDomain, "OPERATOR_ONLY", http.StatusForbidden, fault.Document(
+		"Only a person who operates the module may make this change",
+		"Ask an administrator for the operator role on extensions, or to make the change.",
+		fault.RetryNever,
+		fault.ShowDetail,
+	))
+	// TooManyClaims is a claim made while as many as the module keeps
+	// already wait for their prints.
+	TooManyClaims = fault.Register(faultDomain, "TOO_MANY_CLAIMS", http.StatusTooManyRequests, fault.Document(
+		"Too many claims are waiting for their prints",
+		"Claim a print shortly before it starts, not long ahead. A claim is dropped when its print ends, and after seven days.",
+		fault.RetryAllowed,
+		fault.ShowDetail,
+	))
+	// PageTooLarge is one page of the export that would not fit an answer.
+	PageTooLarge = fault.Register(faultDomain, "PAGE_TOO_LARGE", http.StatusUnprocessableEntity, fault.Document(
+		"That page of the export is too large to answer",
+		"Ask for the same offset with a smaller limit.",
+		fault.RetryNever,
+		fault.ShowDetail,
+		"limit",
+	))
 	// Internal is a failure of the module's own, such as its database.
 	Internal = fault.Register(faultDomain, "INTERNAL", http.StatusInternalServerError, fault.Document(
 		"The module could not answer",

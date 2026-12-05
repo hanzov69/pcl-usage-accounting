@@ -30,9 +30,11 @@
 //	PUT    /printers/{id}/owner   set or clear a printer's default owner
 //	GET    /people                the people the module knows
 //
-// Each path is relative to the mount. The host decides who may call it and
-// then makes the call: view_resource on the instance for a read,
-// operate_resource for a write. The handlers are in internal/routes.
+// Each path is relative to the mount. The host decides which person may call
+// it and then makes the call: view_resource on the instance for a read,
+// operate_resource for a write. Another extension's call arrives with no such
+// check, so the routes decide that one themselves: it may read and it may
+// PUT /claims, and nothing else. The handlers are in internal/routes.
 //
 // # Settings
 //
@@ -330,9 +332,14 @@ func read(sent Settings) (follow.Settings, error) {
 
 // database is the handle plugin.configure opened, the routes it serves, and
 // the follower that runs beside them. A second configure replaces them all:
-// the follower still at work on the old handle is stopped before it is
+// the follower still at work on the old handle is stopped before the new one
+// starts, so two never write the ledger at once, and before its handle is
 // closed.
 type database struct {
+	// swapping holds one swap at a time, from the old runners' stop to the
+	// new ones' start.
+	swapping sync.Mutex
+
 	mu     sync.Mutex
 	db     *sql.DB
 	served http.Handler
@@ -341,19 +348,14 @@ type database struct {
 }
 
 func (d *database) swap(next *sql.DB, served http.Handler, runners ...func(context.Context)) {
-	ctx, cancel := context.WithCancel(context.Background())
+	d.swapping.Lock()
+	defer d.swapping.Unlock()
 
-	var running sync.WaitGroup
-
-	for _, run := range runners {
-		running.Go(func() { run(ctx) })
-	}
-
-	stop := func() { cancel(); running.Wait() }
-
+	// Requests are answered from the new handle from here on. The old
+	// runners are stopped and waited for before the new ones begin.
 	d.mu.Lock()
 	old, oldRunning := d.db, d.stopRunning
-	d.db, d.served, d.stopRunning = next, served, stop
+	d.db, d.served, d.stopRunning = next, served, nil
 	d.mu.Unlock()
 
 	if oldRunning != nil {
@@ -363,6 +365,22 @@ func (d *database) swap(next *sql.DB, served http.Handler, runners ...func(conte
 	if old != nil {
 		_ = old.Close()
 	}
+
+	if len(runners) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var running sync.WaitGroup
+
+	for _, run := range runners {
+		running.Go(func() { run(ctx) })
+	}
+
+	d.mu.Lock()
+	d.stopRunning = func() { cancel(); running.Wait() }
+	d.mu.Unlock()
 }
 
 func (d *database) close() { d.swap(nil, nil) }
