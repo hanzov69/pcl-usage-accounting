@@ -53,7 +53,6 @@
     microsOf,
     money,
     nameOf,
-    plainColorOf,
     weight,
   } from './format';
   import { heldHost } from './host';
@@ -92,6 +91,7 @@
     brand: '',
     name: '',
     color: '',
+    note: '',
     perKg: '',
   };
   let price = $state({ ...NO_PRICE });
@@ -103,6 +103,8 @@
   const currency = $derived(status?.currency ?? 'USD');
   /** Whether the person sees everybody's prints and may change them. */
   const admin = $derived(status?.sees_all ?? false);
+  /** May change what a print already cost: a person who may configure the extensions. */
+  const administrator = $derived(status?.administrator ?? false);
   /** The views a person who sees only their own prints is offered. */
   const views = $derived(
     admin
@@ -218,6 +220,7 @@
         brand: price.brand,
         name: price.name,
         color: price.color,
+        note: price.note,
         micros_per_kg: micros,
       }),
     );
@@ -245,18 +248,14 @@
   };
 
   /**
-   * A color for a person to read: a name as it was written, or for a #RRGGBB
-   * the plain color nearest it with the number beside it, so two filaments of
-   * one maker and type can be told apart in a list that draws no swatch.
+   * A color for a person to read: a name as it was written. A color that
+   * came as a number is drawn as a swatch and not written out: the number
+   * tells a person nothing, and a name guessed from it would be wrong. The
+   * maker's own name for a color, where there is one, is in the product
+   * name.
    */
-  const colorName = (color: string | undefined): string => {
-    if (color === undefined || color === '') return '';
-    const plain = plainColorOf(color);
-
-    return plain === undefined
-      ? color
-      : `${t(`usage-accounting.color.${plain}`)} ${color.toUpperCase()}`;
-  };
+  const colorName = (color: string | undefined): string =>
+    color === undefined || swatchOf(color) !== '' ? '' : color;
 
   /**
    * The color number of a color that is one, to draw as a swatch, and empty
@@ -275,8 +274,9 @@
     name?: string | undefined;
     color?: string | undefined;
     type?: string | undefined;
+    note?: string | undefined;
   }): string =>
-    [f.brand, f.name, colorName(f.color), f.type]
+    [f.brand, f.name, colorName(f.color), f.note, f.type]
       .filter((part) => part)
       .join(' · ');
 
@@ -299,11 +299,17 @@
    * The filaments a line can be said to be: the rules of the price book that
    * name one, for the line's material type or for any.
    */
-  const productsFor = (line: Line): { value: string; label: string }[] => {
+  const productsFor = (
+    line: Line,
+  ): { value: string; label: string; color: string }[] => {
     const type = line.material.toUpperCase();
 
     return [
-      { value: REPORTED, label: t('usage-accounting.prints.asReported') },
+      {
+        value: REPORTED,
+        label: t('usage-accounting.prints.asReported'),
+        color: '',
+      },
       ...(rules ?? [])
         .filter(
           (rule) =>
@@ -312,7 +318,11 @@
               rule.type === '' ||
               type.startsWith(rule.type.toUpperCase())),
         )
-        .map((rule) => ({ value: String(rule.id), label: ruleLabel(rule) })),
+        .map((rule) => ({
+          value: String(rule.id),
+          label: ruleLabel(rule),
+          color: rule.color ?? '',
+        })),
     ];
   };
 
@@ -355,9 +365,10 @@
           brand: filament.brand,
           name: filament.name,
           color: filament.color,
+          note: price.note,
           perKg: price.perKg,
         }
-      : { ...NO_PRICE, perKg: price.perKg };
+      : { ...NO_PRICE, note: price.note, perKg: price.perKg };
   };
 
   /**
@@ -377,7 +388,9 @@
   );
 
   /** The price being changed in the list, and what is typed for it. */
-  let editing = $state<{ id: number; perKg: string } | undefined>(undefined);
+  let editing = $state<{ id: number; perKg: string; note: string } | undefined>(
+    undefined,
+  );
 
   /**
    * Gives a rule a new price. The rule itself is never rewritten: a new one
@@ -387,8 +400,21 @@
   const savePrice = async (rule: Rule): Promise<void> => {
     const micros = microsOf(editing?.perKg ?? '');
     if (micros === undefined) return;
+    const note = (editing?.note ?? '').trim();
+
+    // Only the note changed: the rule stays, and its price with it.
+    if (micros === rule.micros_per_kg) {
+      if (note !== (rule.note ?? '')) {
+        await write(() => ledger.notePrice(rule.id, note));
+      }
+      if (fault === undefined) editing = undefined;
+
+      return;
+    }
+
     await write(() =>
       ledger.addPrice({
+        note,
         material_uuid: rule.material_uuid ?? '',
         filament_source: rule.filament_source ?? '',
         type: rule.type ?? '',
@@ -734,6 +760,7 @@
                       {@const choosable =
                         job.ended &&
                         admin &&
+                        (administrator || !line.priced) &&
                         (line.spool_source ?? '') === '' &&
                         products.length > 1}
                       <div class="flex items-center gap-2">
@@ -754,6 +781,7 @@
                               name: line.name,
                               color: line.color,
                               type: line.material,
+                              note: line.note,
                             }) || t('usage-accounting.material.unknown')}</span
                           >
                         {/if}
@@ -786,9 +814,18 @@
                               )}
                             >
                               {#each products as item (item.value)}
-                                <SelectItem value={item.value}
-                                  >{item.label}</SelectItem
-                                >
+                                <SelectItem value={item.value}>
+                                  <span class="flex items-center gap-2">
+                                    {#if swatchOf(item.color) !== ''}
+                                      <span
+                                        class="size-3 shrink-0 rounded-full border border-black/10"
+                                        style={`background:${swatchOf(item.color)}`}
+                                        aria-hidden="true"
+                                      ></span>
+                                    {/if}
+                                    {item.label}
+                                  </span>
+                                </SelectItem>
                               {/each}
                             </SelectContent>
                           </Select>
@@ -944,6 +981,13 @@
             value={price.name}
             oninput={(e: Event) => (price.name = typed(e))}
           />
+          {#if swatchOf(price.color) !== ''}
+            <span
+              class="size-4 shrink-0 rounded-full border border-black/10"
+              style={`background:${swatchOf(price.color)}`}
+              aria-hidden="true"
+            ></span>
+          {/if}
           <Input
             name="color"
             autocomplete="off"
@@ -953,6 +997,16 @@
             placeholder={t('usage-accounting.prices.color')}
             value={colorName(price.color)}
             oninput={(e: Event) => (price.color = typed(e))}
+          />
+          <Input
+            name="note"
+            autocomplete="off"
+            maxlength={100}
+            class="w-56"
+            aria-label={t('usage-accounting.prices.noteField')}
+            placeholder={t('usage-accounting.prices.noteField')}
+            value={price.note}
+            oninput={(e: Event) => (price.note = typed(e))}
           />
           <Input
             name="per-kg"
@@ -1007,6 +1061,22 @@
                           >{t('usage-accounting.prices.linked')}</Badge
                         >
                       {/if}
+                      {#if editing?.id === rule.id}
+                        {@const typing = editing}
+                        <Input
+                          name="note"
+                          autocomplete="off"
+                          maxlength={100}
+                          class="w-56"
+                          aria-label={t('usage-accounting.prices.noteOf', {
+                            what: ruleLabel(rule),
+                          })}
+                          placeholder={t('usage-accounting.prices.noteField')}
+                          value={typing.note}
+                          oninput={(e: Event) =>
+                            (editing = { ...typing, note: typed(e) })}
+                        />
+                      {/if}
                     </span>
                   </TableCell>
                   {#if editing?.id === rule.id}
@@ -1022,7 +1092,7 @@
                         })}
                         value={typing.perKg}
                         oninput={(e: Event) =>
-                          (editing = { id: rule.id, perKg: typed(e) })}
+                          (editing = { ...typing, perKg: typed(e) })}
                       />
                     </TableCell>
                     <TableCell class="text-end whitespace-nowrap">
@@ -1056,6 +1126,7 @@
                           editing = {
                             id: rule.id,
                             perKg: String(rule.micros_per_kg / MICROS_PER_UNIT),
+                            note: rule.note ?? '',
                           };
                         }}>{t('usage-accounting.prices.edit')}</Button
                       >

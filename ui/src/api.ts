@@ -97,6 +97,9 @@ export const ledgerOn = (host: ModuleHost) => {
     prices: () => routes.listPrices({}, signal),
     addPrice: (body: Schemas['NewRule']) => routes.addPrice({ body }, signal),
     retirePrice: (id: number) => routes.retirePrice({ path: { id } }, signal),
+    /** Writes the note of a price, which changes no price. */
+    notePrice: (id: number, note: string) =>
+      routes.notePrice({ path: { id }, body: { note } }, signal),
     applyPrices: () => routes.applyPrices({}, signal),
     printers: () => routes.listPrinters({}, signal),
     setOwner: (id: string, subject: string) =>

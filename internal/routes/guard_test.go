@@ -261,10 +261,14 @@ func TestAClaimIsHeldToAShapeAndANumber(t *testing.T) {
 		// A print that ended more than a day ago is not a program's to
 		// reassign. The ledger's clock reads the day after `day`.
 		if _, err := store.SettleJob(ctx, ledger.Settlement{
-			Start: ledger.Start{JobID: "old", DeviceID: "p1", Started: day.Add(-3 * time.Hour)},
+			Start: ledger.Start{JobID: "old", DeviceID: "p1", CommandID: "cmd-old", Started: day.Add(-3 * time.Hour)},
 			Ended: day.Add(-time.Hour), Outcome: "finished",
 			Attribution: charge.SourceNone, ChargeTo: charge.TargetUser, Review: charge.ReviewNone,
 		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.Authorized(ctx, "cmd-old", queue); err != nil {
 			t.Fatal(err)
 		}
 
@@ -284,6 +288,14 @@ func TestAClaimIsHeldToAShapeAndANumber(t *testing.T) {
 
 		refused(t, callAs(t, h, queue, http.MethodPut, "/claims", `{"subject":"user:cy","command_id":"one-more"}`, nil),
 			http.StatusTooManyRequests, "TOO_MANY_CLAIMS")
+
+		// The number is the caller's own: another extension is not kept out
+		// by it.
+		callAs(t, h, "sink:other", http.MethodPut, "/claims", `{"subject":"user:cy","command_id":"one-more"}`, &claimed)
+
+		if !claimed.Pending {
+			t.Errorf("another caller's claim answered %+v", claimed)
+		}
 
 		// A claim that replaces one that waits is still taken.
 		callAs(t, h, queue, http.MethodPut, "/claims", `{"subject":"user:bo","device_id":"p1"}`, &claimed)

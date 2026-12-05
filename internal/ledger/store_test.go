@@ -269,7 +269,7 @@ func TestUnpricedLinesArePricedLater(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		priced, err := s.PriceUnpriced(ctx, "EUR")
+		priced, err := s.PriceUnpriced(ctx, "EUR", nil)
 		if err != nil || priced != 1 {
 			t.Fatalf("priced %d lines, %v; want 1", priced, err)
 		}
@@ -283,7 +283,7 @@ func TestUnpricedLinesArePricedLater(t *testing.T) {
 			t.Errorf("the ASA line was priced: %+v", l)
 		}
 
-		if priced, _ = s.PriceUnpriced(ctx, "EUR"); priced != 0 {
+		if priced, _ = s.PriceUnpriced(ctx, "EUR", nil); priced != 0 {
 			t.Errorf("a second run priced %d lines", priced)
 		}
 	})
@@ -534,7 +534,7 @@ func TestAPrintsFilamentIsNamedAfterwardsAndPricedAgain(t *testing.T) {
 			t.Fatal("the line has no id")
 		}
 
-		if err = s.SetLineMaterial(ctx, "a", id, ledger.Filament{Brand: "polymaker", Color: "white"}, "user:admin", "USD"); err != nil {
+		if err = s.SetLineMaterial(ctx, "a", id, ledger.Filament{Brand: "polymaker", Color: "white"}, "user:admin", "USD", true); err != nil {
 			t.Fatal(err)
 		}
 
@@ -544,12 +544,18 @@ func TestAPrintsFilamentIsNamedAfterwardsAndPricedAgain(t *testing.T) {
 		}
 
 		history, _ := s.Adjustments(ctx, "a")
-		if len(history) != 1 || history[0].Field != "material" || history[0].Old != "" || history[0].New != "polymaker white" {
+		if len(history) != 2 || history[0].Field != "material" || history[0].Old != "" || history[0].New != "polymaker white" ||
+			history[1].Field != "cost" || history[1].Old != "2.0000 USD" || history[1].New != "1.5730 USD" {
 			t.Errorf("the history reads %+v", history)
 		}
 
+		// A line that has a price is not changed without the word to.
+		if err = s.SetLineMaterial(ctx, "a", id, ledger.Filament{Brand: "x"}, "user:lee", "USD", false); !errors.Is(err, ledger.ErrPriced) {
+			t.Errorf("changing a priced line without the word to answered %v", err)
+		}
+
 		// Named by the filament's id, whatever it is called now.
-		if err = s.SetLineMaterial(ctx, "a", id, ledger.Filament{MaterialUUID: "F-1", Brand: "Polymaker", Name: "Renamed"}, "user:admin", "USD"); err != nil {
+		if err = s.SetLineMaterial(ctx, "a", id, ledger.Filament{MaterialUUID: "F-1", Brand: "Polymaker", Name: "Renamed"}, "user:admin", "USD", true); err != nil {
 			t.Fatal(err)
 		}
 
@@ -561,7 +567,7 @@ func TestAPrintsFilamentIsNamedAfterwardsAndPricedAgain(t *testing.T) {
 		// A product no rule knows falls back to the price of its type, and
 		// clearing the names puts the line back to what the printer reported.
 		for _, f := range []ledger.Filament{{Brand: "Acme", Color: "Glitter"}, {}} {
-			if err = s.SetLineMaterial(ctx, "a", id, f, "user:admin", "USD"); err != nil {
+			if err = s.SetLineMaterial(ctx, "a", id, f, "user:admin", "USD", true); err != nil {
 				t.Fatal(err)
 			}
 
@@ -571,15 +577,15 @@ func TestAPrintsFilamentIsNamedAfterwardsAndPricedAgain(t *testing.T) {
 			}
 		}
 
-		if err = s.SetLineMaterial(ctx, "a", 9999, ledger.Filament{Brand: "x"}, "", "USD"); !errors.Is(err, ledger.ErrNoLine) {
+		if err = s.SetLineMaterial(ctx, "a", 9999, ledger.Filament{Brand: "x"}, "", "USD", true); !errors.Is(err, ledger.ErrNoLine) {
 			t.Errorf("a missing line answered %v", err)
 		}
 
-		if err = s.SetLineMaterial(ctx, "nope", id, ledger.Filament{Brand: "x"}, "", "USD"); !errors.Is(err, ledger.ErrNoJob) {
+		if err = s.SetLineMaterial(ctx, "nope", id, ledger.Filament{Brand: "x"}, "", "USD", true); !errors.Is(err, ledger.ErrNoJob) {
 			t.Errorf("a missing print answered %v", err)
 		}
 
-		if err = s.SetLineMaterial(ctx, "open", id, ledger.Filament{Brand: "x"}, "", "USD"); !errors.Is(err, ledger.ErrNotSettled) {
+		if err = s.SetLineMaterial(ctx, "open", id, ledger.Filament{Brand: "x"}, "", "USD", true); !errors.Is(err, ledger.ErrNotSettled) {
 			t.Errorf("a print on the bed answered %v", err)
 		}
 
@@ -596,7 +602,7 @@ func TestAPrintsFilamentIsNamedAfterwardsAndPricedAgain(t *testing.T) {
 
 		settle(t, s, ledger.Settlement{Start: start("u", "p1", time.Hour), Lines: []ledger.PricedLine{line("0", "asa", 5, 0), line("1", "ASA", 5, 0), line("2", "PP", 1, 0)}})
 
-		if types, typesErr := s.UnpricedTypes(ctx); typesErr != nil || len(types) != 2 || types[0] != "ASA" || types[1] != "PP" {
+		if types, typesErr := s.UnpricedTypes(ctx, nil); typesErr != nil || len(types) != 2 || types[0] != "ASA" || types[1] != "PP" {
 			t.Errorf("the unpriced types read %v, %v", types, typesErr)
 		}
 	})
@@ -619,7 +625,7 @@ func TestEarlierPrintsAreStampedWithAGroupOnce(t *testing.T) {
 			return 0, ""
 		}
 
-		stamped, err := s.StampGroups(ctx, lookup)
+		stamped, err := s.StampGroups(ctx, nil, lookup)
 		if err != nil || stamped != 1 {
 			t.Fatalf("stamped %d prints, %v; want the one of ana's without a group", stamped, err)
 		}
@@ -630,7 +636,7 @@ func TestEarlierPrintsAreStampedWithAGroupOnce(t *testing.T) {
 			}
 		}
 
-		if stamped, _ = s.StampGroups(ctx, lookup); stamped != 0 {
+		if stamped, _ = s.StampGroups(ctx, nil, lookup); stamped != 0 {
 			t.Errorf("a second run stamped %d prints", stamped)
 		}
 

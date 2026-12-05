@@ -16,6 +16,7 @@ export const operationTable = {
   "list-people": { id: "list-people", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/people", response: "json", anonymous: false },
   "list-prices": { id: "list-prices", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/prices", response: "json", anonymous: false },
   "list-printers": { id: "list-printers", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/printers", response: "json", anonymous: false },
+  "note-price": { id: "note-price", method: "PATCH", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/prices/{id}", body: "application/json", response: "json", anonymous: false },
   "read-job": { id: "read-job", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/jobs/{id}", response: "json", anonymous: false },
   "read-status": { id: "read-status", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/status", response: "json", anonymous: false },
   "read-summary": { id: "read-summary", method: "GET", path: "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/summary", response: "json", anonymous: false },
@@ -141,6 +142,19 @@ export interface Operations {
   ): Promise<operations["list-printers"]["responses"][200]["content"]["application/json"]>;
 
   /**
+   * PATCH /api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/prices/{id}
+   *
+   * Write the note of a price rule
+   */
+  notePrice(
+    request: {
+      path: operations["note-price"]["parameters"]["path"];
+      body: NonNullable<operations["note-price"]["requestBody"]>["content"]["application/json"];
+    },
+    signal?: AbortSignal,
+  ): Promise<operations["note-price"]["responses"][200]["content"]["application/json"]>;
+
+  /**
    * GET /api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/jobs/{id}
    *
    * One print
@@ -236,6 +250,7 @@ export function bindOperations(transport: Transport): Operations {
     listPeople: (request = {}, signal) => transport.call(operationTable["list-people"], request, signal),
     listPrices: (request = {}, signal) => transport.call(operationTable["list-prices"], request, signal),
     listPrinters: (request = {}, signal) => transport.call(operationTable["list-printers"], request, signal),
+    notePrice: (request, signal) => transport.call(operationTable["note-price"], request, signal),
     readJob: (request, signal) => transport.call(operationTable["read-job"], request, signal),
     readStatus: (request = {}, signal) => transport.call(operationTable["read-status"], request, signal),
     readSummary: (request = {}, signal) => transport.call(operationTable["read-summary"], request, signal),

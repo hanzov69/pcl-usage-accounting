@@ -7,6 +7,66 @@ Write the entry in the same change as the code. One bullet per behaviour a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
+## 0.1.2 - 2026-12-05
+
+### Security
+
+- `PUT /claims` took any caller's word for any print. A claim is now tied to its caller: it
+  counts only for a print the server's audit trail says that caller started. A call the server
+  names no caller for is refused with `CALLER_UNKNOWN`. A claim on a print somebody else
+  started, or one nobody is named for, is refused with `NOT_YOUR_PRINT`. A claim made ahead of
+  a print is read when the print ends only if its caller started that print. Each caller's
+  claims are kept apart, so one extension can no longer replace another's claim, and the limit
+  of 1,000 waiting claims is each caller's own.
+- A person who operates the extension was shown every printer's prints, the whole fleet and the
+  export, also for printers the server does not show them. `GET /jobs`, `GET /jobs/{id}`,
+  `GET /summary`, `GET /export`, `GET /printers` and the counts of `GET /status` are now drawn
+  only from the printers the server lists for the caller. The same holds for a person who sees
+  only their own prints and for another extension. `PATCH /jobs/{id}`,
+  `PUT /jobs/{id}/lines/{line}/material` and `PUT /printers/{id}/owner` answer
+  `JOB_NOT_FOUND` or `PRINTER_NOT_FOUND` for a printer the caller is not shown.
+- When the server cannot say which printers a caller may see, a read is refused with
+  `ACCESS_UNKNOWN` and shows nothing.
+- The `recorded` event carried every print's person, printer, weight and cost to everybody who
+  may view the extension, whichever printers they may see. It now carries `{"job_id": "..."}`
+  only. A listener reads the print with `GET /jobs/{id}`.
+- What a print cost could be changed afterwards by any operator, by naming another filament for
+  a line with `PUT /jobs/{id}/lines/{line}/material`. A line that already has a price is now
+  changed only by a person who may configure the extensions; anybody else is refused with
+  `PRICED_LINE`. An operator can still name the filament of a line that has no price, which
+  prices it once. The cost before and after each change is recorded with who made it, beside
+  the filament before and after, and `GET /jobs/{id}` answers both.
+- `POST /prices/apply` and `POST /groups/refresh` touched every printer's prints. They now touch
+  only prints on the printers the server lists for the caller. As before, neither changes a
+  line that has a price or a print that has a group.
+- `GET /people` told every operator everybody the extension knows. A person who operates the
+  extension and may not configure it is now told the people of the printers the server shows
+  them, and themselves.
+
+### Changed
+
+- The extension asks for one more check at install, `configure_resource`. A print on a printer
+  the server no longer has is on nobody's list of printers. It is shown to the person it is
+  attributed to, and otherwise only to a person who may configure the extensions. An operator
+  who is not one no longer sees other people's prints on a removed printer.
+- An extension that claims prints must start them in its own name. A claim for a print started
+  by a person, by another extension or at the printer is no longer taken. On a printer where
+  the extension was not given the manager role it cannot read the audit trail, and no print
+  there can be claimed.
+- Claims that were waiting with no caller recorded are dropped by the upgrade.
+- The page no longer writes a color that came as a number as a guessed name and the number,
+  such as "Brown #3D3E3D" for a dark gray filament. Such a color is drawn as a swatch only, in
+  the prints, the price book and both lists. A color written as a name is shown as written.
+- A price can carry a note of up to 100 characters, to tell one filament from another of the
+  same maker and product. Write it when adding a price, or with Edit on the Prices tab.
+  `POST /prices` takes `note`, `PATCH /prices/{id}` rewrites it without a new rule, and a rule
+  that replaces one keeps its note. The note is shown on the price and on every line it
+  priced, `GET /jobs` answers it on each line, and `GET /export` carries it in a new last
+  column, `note`. It changes no price and no cost.
+- `GET /status` answers `administrator`: whether the caller may configure the extensions.
+- A claim on a print still on the bed whose start the extension has not read yet waits, and is
+  no longer refused.
+
 ## 0.1.1 - 2026-12-04
 
 ### Security

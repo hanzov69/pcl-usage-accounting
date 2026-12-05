@@ -10,7 +10,7 @@ name: usage-accounting
 # which is what a module with a process needs. The browser half is declared
 # beside it, as `service.assets`.
 kind: sink
-version: 0.1.1
+version: 0.1.2
 license: OCL v1.1 + Micro v1 + NoSaaS v1 + SWAtt v1
 title: Usage Accounting
 summary: Keeps a ledger of the filament each print used, who printed it and what it cost, with reports per person, group, printer and material. Works alone, and best beside Spool-Sync and Access & Groups.
@@ -93,9 +93,12 @@ calls:
 
 # Ask whether the person calling may operate this kind of module, which is
 # how an administrator of the ledger is told from a person who sees only
-# their own prints and costs.
+# their own prints and costs. And whether they may configure the extensions:
+# only such a person is shown other people's prints on a printer the server
+# no longer has, since the server can show nobody that printer.
 checks:
   - operate_resource
+  - configure_resource
 
 # List the people of the server, so an administrator can pick a printer's
 # default owner and reassign a print by name. A server that signs people in
@@ -104,14 +107,14 @@ checks:
 list_people: true
 
 # What the module tells other modules: one event for each print entered in
-# the ledger, with who it belongs to, its printer, what it consumed and what
-# it cost.
+# the ledger, carrying the print's id and nothing else.
 #
 # The module publishes nothing until an operator allows it. Once allowed, the
 # server delivers the event to everybody who may view this module, in the
-# browser's event stream as well as to other modules. That is every print's
-# person, grams and cost, to people whose own page shows them only their own
-# prints. Allow it only where that is acceptable.
+# browser's event stream as well as to other modules, whichever printers they
+# may see. So the event names no person, printer, weight or cost: a listener
+# reads the print from GET /jobs/{id}, which answers each caller only what
+# that caller may see.
 events:
   recorded: recorded
 

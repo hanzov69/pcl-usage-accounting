@@ -10,8 +10,11 @@
 // operator approved the call, with no permission asked and as itself, a
 // principal such as sink:queue. So this package decides what such a caller
 // may do: it may read, narrowed as any caller who does not operate the
-// module, and it may PUT /claims. Every other change is refused in one
-// place, where the routes are registered.
+// module, and it may PUT /claims for a print it started. Every other change
+// is refused in one place, where the routes are registered.
+//
+// Neither decides which printers an answer is about. Every read is drawn
+// from the printers the host lists for the caller (seen.go).
 package routes
 
 import (
@@ -88,6 +91,8 @@ type Routes struct {
 	settings  func() follow.Settings
 	groups    groups.Lookup
 	access    Access
+	fleet     Fleet
+	sights    sights
 	filaments Filaments
 	who       func(*http.Request) string
 	log       *slog.Logger
@@ -116,7 +121,8 @@ func due(last time.Time, every time.Duration) (time.Time, bool) {
 	return now, last.IsZero() || now.Sub(last) >= every
 }
 
-// claimRoute is the one change a caller that is not a person may make.
+// claimRoute is the one change a caller that is not a person may make, and
+// only for a print it started.
 const claimRoute = "PUT /claims"
 
 // noOne stands for a caller the host named nobody for. It is the subject of
@@ -164,6 +170,7 @@ func New(store *ledger.Store, printers Printers, directory Directory, settings f
 	handle("GET /filaments", rt.listFilaments)
 	handle("GET /prices", rt.prices)
 	handle("POST /prices", rt.addPrice)
+	handle("PATCH /prices/{id}", rt.notePrice)
 	handle("DELETE /prices/{id}", rt.retirePrice)
 	handle("POST /prices/apply", rt.applyPrices)
 	handle("GET /printers", rt.listPrinters)
@@ -184,6 +191,14 @@ func New(store *ledger.Store, printers Printers, directory Directory, settings f
 // the person it authorized in the request's context, which only the host can
 // do, so a test names its caller this way.
 func (rt *Routes) PrincipalFrom(who func(*http.Request) string) { rt.who = who }
+
+// WithFleet gives the routes the host's listing of printers. Every read is
+// then narrowed to the printers the host lists for the caller.
+func (rt *Routes) WithFleet(fleet Fleet) *Routes {
+	rt.fleet = fleet
+
+	return rt
+}
 
 // WithFilaments gives the routes the spool extension's filaments, which a
 // price can then be written for by picking one.
@@ -309,9 +324,19 @@ func (rt *Routes) scoped(w http.ResponseWriter, r *http.Request) (ledger.Filter,
 		return f, false
 	}
 
-	if who, restricted := rt.own(r); restricted {
+	who, restricted := rt.own(r)
+	if restricted {
 		f.Subject, f.Nothing = &who, who == noOne
 	}
+
+	seen, err := rt.seen(r, restricted)
+	if err != nil {
+		rt.unseen(w, r, err)
+
+		return f, false
+	}
+
+	f.Seen = seen
 
 	return f, true
 }
@@ -381,6 +406,8 @@ type lineBody struct {
 	MicrosPerGram int64   `json:"micros_per_gram,omitempty"`
 	CostMicros    int64   `json:"cost_micros"`
 	Currency      string  `json:"currency,omitempty"`
+	// Note is the note of the price that priced the line.
+	Note string `json:"note,omitempty"`
 }
 
 type jobBody struct {
@@ -421,7 +448,7 @@ func jobOf(j ledger.Job) jobBody {
 			ID: l.ID, Brand: l.Brand, Name: l.Name, Color: l.Color, SpoolID: l.SpoolID, SpoolSource: l.SpoolSource,
 			Tool: l.Tool, Material: l.Material, MaterialUUID: l.MaterialUUID, MM: l.MM, Grams: l.Grams,
 			Source: string(l.Source), Priced: l.Priced, RuleID: l.RuleID, MicrosPerGram: l.MicrosPerGram,
-			CostMicros: l.CostMicros, Currency: l.Currency,
+			CostMicros: l.CostMicros, Currency: l.Currency, Note: l.Note,
 		})
 	}
 
@@ -445,16 +472,23 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) {
 	if _, restricted := rt.own(r); restricted {
 		answer(w, http.StatusOK, map[string]any{
 			"currency": settings.Currency, "failed_policy": string(settings.Policy),
-			"principal": rt.who(r), "sees_all": false, "price_rules": len(book),
+			"principal": rt.who(r), "sees_all": false, "administrator": false, "price_rules": len(book),
 			"unpriced_grams": 0, "pending_review": 0, "unassigned_prints": 0, "unpriced_types": []string{},
 		})
 
 		return
 	}
 
-	// Counted by queries of their own, each on an index that holds only
-	// what it counts. The page asks for the status every time it opens.
-	left, err := rt.store.Outstanding(r.Context())
+	// Counted over the printers the caller may see, by queries of their own,
+	// each on an index that holds only what it counts. The page asks for the status every time it opens.
+	seen, err := rt.seen(r, false)
+	if err != nil {
+		rt.unseen(w, r, err)
+
+		return
+	}
+
+	left, err := rt.store.Outstanding(r.Context(), seen)
 	if err != nil {
 		rt.fail(w, r, err)
 
@@ -463,7 +497,7 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) {
 
 	// The material types with a line no rule priced: the type prices to
 	// write so that nothing goes uncosted.
-	missing, err := rt.store.UnpricedTypes(r.Context())
+	missing, err := rt.store.UnpricedTypes(r.Context(), seen)
 	if err != nil {
 		rt.fail(w, r, err)
 
@@ -480,6 +514,7 @@ func (rt *Routes) status(w http.ResponseWriter, r *http.Request) {
 		"failed_policy":     string(settings.Policy),
 		"principal":         rt.who(r),
 		"sees_all":          true,
+		"administrator":     rt.administrator(r),
 		"price_rules":       len(book),
 		"unpriced_grams":    left.UnpricedGrams,
 		"pending_review":    left.PendingReview,
@@ -589,8 +624,23 @@ func (rt *Routes) job(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Somebody else's print reads as no print, so its id tells nothing.
-	if who, restricted := rt.own(r); restricted && (who == noOne || j.Subject != who) {
+	// Somebody else's print reads as no print, so its id tells nothing. So
+	// does one on a printer the caller may not see.
+	who, restricted := rt.own(r)
+	if restricted && (who == noOne || j.Subject != who) {
+		refuse(w, r, JobNotFound.New("no print "+id).With(fault.StringParam("job_id", id)))
+
+		return
+	}
+
+	seen, err := rt.seen(r, restricted)
+	if err != nil {
+		rt.unseen(w, r, err)
+
+		return
+	}
+
+	if !seen.Has(j.DeviceID) {
 		refuse(w, r, JobNotFound.New("no print "+id).With(fault.StringParam("job_id", id)))
 
 		return
@@ -618,6 +668,37 @@ func (rt *Routes) job(w http.ResponseWriter, r *http.Request) {
 	}
 
 	answer(w, http.StatusOK, map[string]any{"job": jobOf(j), "adjustments": changes})
+}
+
+// shown says the caller may see the print a change names, and answers the
+// refusal when not. A print on a printer the caller may not see reads as no
+// print, as it does to a read.
+func (rt *Routes) shown(w http.ResponseWriter, r *http.Request, id string) bool {
+	if rt.fleet == nil {
+		return true
+	}
+
+	seen, err := rt.seen(r, false)
+	if err != nil {
+		rt.unseen(w, r, err)
+
+		return false
+	}
+
+	j, err := rt.store.Job(r.Context(), id)
+	if err != nil && !errors.Is(err, ledger.ErrNoJob) {
+		rt.fail(w, r, err)
+
+		return false
+	}
+
+	if err != nil || !seen.Has(j.DeviceID) {
+		refuse(w, r, JobNotFound.New("no print "+id).With(fault.StringParam("job_id", id)))
+
+		return false
+	}
+
+	return true
 }
 
 // read decodes a JSON body into v, refusing one that is too large, is not
@@ -687,6 +768,9 @@ func (rt *Routes) adjust(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
+	if !rt.shown(w, r, id) {
+		return
+	}
 
 	changed, err := rt.store.Adjust(r.Context(), id, rt.who(r), change)
 
@@ -706,22 +790,29 @@ func (rt *Routes) adjust(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// claim takes another extension's word for who a print belongs to. A queue
-// starts prints as itself, so the audit trail names the queue: this is how
-// the person who queued the file is charged instead.
+// claim takes a caller's word for who a print it started belongs to. A
+// queue starts prints as itself, so the audit trail names the queue: this is
+// how the person who queued the file is charged instead.
+//
+// A claim is tied to its caller. It counts only for a print the server's
+// audit trail says that caller started, so an extension can say who its own
+// prints are for and nobody else's. A caller the host named nobody for is
+// refused. A claim on a print known to be somebody else's is refused at
+// once. One on a print the ledger does not hold yet waits, and is read when
+// the print ends only if the caller turns out to have started it.
 //
 // The print is named by its job id, by the command that started it, or by
-// its printer, which claims the next print there. A print that ended within
-// the last day is reassigned at once, unless the audit trail named a person
-// for it or an administrator already assigned it. An older one is left as it
-// is: the ledger of last month is not a program's to rewrite. Otherwise the
-// claim waits for the print to end.
+// its printer, which claims the caller's next print there. A print that
+// ended within the last day is reassigned at once, unless the audit trail
+// named a person for it or an administrator already assigned it. An older
+// one is left as it is: the ledger of last month is not a program's to
+// rewrite.
 //
 // This is the one change the host lets another extension make with nothing
 // asked, so everything it stores is held to a shape and to a number: the
 // person is a subject the host could have given, the print's name is an id,
-// and only so many claims wait at once. The person is listed among the
-// people when the claim is used on a print, and not before.
+// and only so many claims of one caller wait at once. The person is listed
+// among the people when the claim is used on a print, and not before.
 func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Subject   string `json:"subject"`
@@ -771,10 +862,23 @@ func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx, by := r.Context(), rt.who(r)
+	if by == "" {
+		refuse(w, r, CallerUnknown.New("a claim is taken only from a caller the server names"))
 
-	jobID, settled, err := rt.settledFor(ctx, kind, key)
+		return
+	}
+
+	jobID, settled, starter, known, err := rt.startedBy(ctx, kind, key)
 	if err != nil {
 		rt.fail(w, r, err)
+
+		return
+	}
+
+	// Refused whether the print is on the bed or ended: who started it does
+	// not change.
+	if known && starter != by {
+		refuse(w, r, NotYourPrint.New("the audit trail does not say the caller started that print"))
 
 		return
 	}
@@ -829,28 +933,50 @@ func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 	answer(w, http.StatusOK, map[string]any{"applied": true, "pending": false, "job_id": jobID})
 }
 
-// settledFor answers the settled print a claim names, and false when the
-// print has not ended or the ledger does not hold it. A claim on a printer
-// is always for a print still to come.
-func (rt *Routes) settledFor(ctx context.Context, kind ledger.ClaimKind, key string) (string, bool, error) {
+// startedBy answers what the ledger knows of the print a claim names: its
+// id and whether it has ended, and who the audit trail says started it.
+// known is false while the ledger cannot say who started it, which is a
+// print or a command it has not seen yet, and any claim on a printer, which
+// is for a print still to come. A print the ledger holds with nobody named
+// for its start is known to be nobody's: it was started at the printer, or
+// the module was not let read the audit trail.
+func (rt *Routes) startedBy(ctx context.Context, kind ledger.ClaimKind, key string,
+) (jobID string, settled bool, starter string, known bool, err error) {
 	switch kind {
 	case ledger.ClaimJob:
-		job, err := rt.store.Job(ctx, key)
-		if errors.Is(err, ledger.ErrNoJob) {
-			return "", false, nil
+		job, jobErr := rt.store.Job(ctx, key)
+		if errors.Is(jobErr, ledger.ErrNoJob) {
+			return "", false, "", false, nil
 		}
 
-		return key, err == nil && job.Ended != nil, err
+		if jobErr != nil {
+			return "", false, "", false, jobErr
+		}
+
+		starter, err = rt.store.AuthorizedBy(ctx, job.CommandID)
+
+		// A print on the bed whose command nobody is named for yet may be
+		// one whose authorization the module has not read. Its claim waits,
+		// and counts when the print ends only if the caller started it.
+		known = job.Ended != nil || starter != "" || job.CommandID == ""
+
+		return key, job.Ended != nil, starter, known, err
 	case ledger.ClaimCommand:
-		return rt.store.SettledJobByCommand(ctx, key)
+		if starter, err = rt.store.AuthorizedBy(ctx, key); err != nil {
+			return "", false, "", false, err
+		}
+
+		jobID, settled, err = rt.store.SettledJobByCommand(ctx, key)
+
+		// A command nobody is named for may be one whose authorization the
+		// module has not read yet. One with a print is known all the same.
+		return jobID, settled, starter, starter != "" || settled, err
 	case ledger.ClaimDevice:
 	}
 
-	return "", false, nil
+	return "", false, "", false, nil
 }
 
-// setMaterial says which filament one line of a print consumed, by its maker
-// and product, and prices the line again. A printer reports only the type.
 func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		MaterialUUID string `json:"material_uuid"`
@@ -878,11 +1004,17 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !rt.shown(w, r, id) {
+		return
+	}
+
 	err = rt.store.SetLineMaterial(r.Context(), id, line, ledger.Filament{
 		MaterialUUID: body.MaterialUUID, Brand: body.Brand, Name: body.Name, Color: body.Color,
-	}, rt.who(r), rt.settings().Currency)
+	}, rt.who(r), rt.settings().Currency, rt.administrator(r))
 
 	switch {
+	case errors.Is(err, ledger.ErrPriced):
+		refuse(w, r, PricedLine.New("line "+text+" of print "+id+" already has a price"))
 	case errors.Is(err, ledger.ErrNoJob):
 		refuse(w, r, JobNotFound.New("no print "+id).With(fault.StringParam("job_id", id)))
 	case errors.Is(err, ledger.ErrNotSettled):
@@ -906,7 +1038,14 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 // refreshGroups gives every settled print that has no group the group its
 // person is in now. A print that has one keeps it.
 func (rt *Routes) refreshGroups(w http.ResponseWriter, r *http.Request) {
-	stamped, err := rt.store.StampGroups(r.Context(), func(ctx context.Context, subject string) (int64, string) {
+	seen, err := rt.seen(r, false)
+	if err != nil {
+		rt.unseen(w, r, err)
+
+		return
+	}
+
+	stamped, err := rt.store.StampGroups(r.Context(), seen, func(ctx context.Context, subject string) (int64, string) {
 		group := rt.groups(ctx, subject)
 
 		return group.ID, group.Name
@@ -929,6 +1068,7 @@ type ruleBody struct {
 	Type         string `json:"type,omitempty"`
 	// FilamentSource says where the filament a rule names by id is kept.
 	FilamentSource string     `json:"filament_source,omitempty"`
+	Note           string     `json:"note,omitempty"`
 	MicrosPerGram  int64      `json:"micros_per_gram"`
 	MicrosPerKg    int64      `json:"micros_per_kg"`
 	CreatedAt      time.Time  `json:"created_at"`
@@ -939,8 +1079,8 @@ type ruleBody struct {
 func ruleOf(r ledger.Rule) ruleBody {
 	return ruleBody{
 		ID: r.ID, MaterialUUID: r.MaterialUUID, Brand: r.Brand, Name: r.Name, Color: r.Color, Type: r.Type,
-		FilamentSource: r.FilamentSource,
-		MicrosPerGram:  r.MicrosPerGram, MicrosPerKg: r.MicrosPerGram * gramsPerKilogram,
+		FilamentSource: r.FilamentSource, Note: r.Note,
+		MicrosPerGram: r.MicrosPerGram, MicrosPerKg: r.MicrosPerGram * gramsPerKilogram,
 		CreatedAt: r.CreatedAt, CreatedBy: r.CreatedBy, RetiredAt: r.RetiredAt,
 	}
 }
@@ -1017,7 +1157,9 @@ func (rt *Routes) addPrice(w http.ResponseWriter, r *http.Request) {
 		Type         string `json:"type"`
 		// FilamentSource names where a filament given by id is kept.
 		FilamentSource string `json:"filament_source"`
-		MicrosPerKg    *int64 `json:"micros_per_kg"`
+		// Note tells this filament from another of the same names.
+		Note        string `json:"note"`
+		MicrosPerKg *int64 `json:"micros_per_kg"`
 	}
 
 	if !read(w, r, &body) {
@@ -1043,6 +1185,11 @@ func (rt *Routes) addPrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	note, ok := priceNote(w, r, body.Note)
+	if !ok {
+		return
+	}
+
 	rule, err := rt.store.AddRule(r.Context(), pricing.Rule{
 		MaterialUUID: body.MaterialUUID, Brand: body.Brand, Name: body.Name, Color: body.Color,
 		Type:          strings.ToUpper(body.Type),
@@ -1054,7 +1201,68 @@ func (rt *Routes) addPrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if note != "" {
+		if err = rt.store.SetRuleNote(r.Context(), rule.ID, note); err != nil {
+			rt.fail(w, r, err)
+
+			return
+		}
+
+		rule.Note = note
+	}
+
 	answer(w, http.StatusCreated, ruleOf(rule))
+}
+
+// priceNote reads the note of a price: one line of text, a hundred
+// characters at most.
+func priceNote(w http.ResponseWriter, r *http.Request, text string) (string, bool) {
+	note := strings.TrimSpace(text)
+	if !isText(note, maxPriceNote) {
+		invalid(w, r, "note", "write at most 100 characters, with no line break or other control character")
+
+		return "", false
+	}
+
+	return note, true
+}
+
+// notePrice writes the note of a price, in force or retired. It changes no
+// price and no print's cost: the note only says which filament the price is
+// for, on the price and on the prints it priced.
+func (rt *Routes) notePrice(w http.ResponseWriter, r *http.Request) {
+	text := r.PathValue("id")
+
+	id, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		refuse(w, r, RuleNotFound.New("no rule "+text).With(fault.StringParam("rule_id", text)))
+
+		return
+	}
+
+	var body struct {
+		Note string `json:"note"`
+	}
+
+	if !read(w, r, &body) {
+		return
+	}
+
+	note, ok := priceNote(w, r, body.Note)
+	if !ok {
+		return
+	}
+
+	err = rt.store.SetRuleNote(r.Context(), id, note)
+
+	switch {
+	case errors.Is(err, ledger.ErrNoRule):
+		refuse(w, r, RuleNotFound.New("no rule "+text).With(fault.StringParam("rule_id", text)))
+	case err != nil:
+		rt.fail(w, r, err)
+	default:
+		answer(w, http.StatusOK, map[string]any{"note": note})
+	}
 }
 
 func (rt *Routes) retirePrice(w http.ResponseWriter, r *http.Request) {
@@ -1084,7 +1292,14 @@ func (rt *Routes) retirePrice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Routes) applyPrices(w http.ResponseWriter, r *http.Request) {
-	priced, err := rt.store.PriceUnpriced(r.Context(), rt.settings().Currency)
+	seen, err := rt.seen(r, false)
+	if err != nil {
+		rt.unseen(w, r, err)
+
+		return
+	}
+
+	priced, err := rt.store.PriceUnpriced(r.Context(), rt.settings().Currency, seen)
 	if err != nil {
 		rt.fail(w, r, err)
 
@@ -1129,8 +1344,16 @@ func (rt *Routes) listPrinters(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Nobody is told of a printer the server does not show them.
+	seen, err := rt.seen(r, false)
+	if err != nil {
+		rt.unseen(w, r, err)
+
+		return
+	}
+
 	for _, p := range fleet {
-		if restricted && !mine[p.ID] {
+		if (restricted && !mine[p.ID]) || !seen.Has(p.ID) {
 			continue
 		}
 
@@ -1159,10 +1382,18 @@ func (rt *Routes) setOwner(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Only a printer the module follows has an owner. Any other id would be
-	// a row nothing ever reads.
+	// a row nothing ever reads. One the caller may not see reads the same.
 	id := r.PathValue("id")
 
-	if !slices.ContainsFunc(rt.printers.Printers(), func(p follow.Printer) bool { return p.ID == id }) {
+	seen, err := rt.seen(r, false)
+	if err != nil {
+		rt.unseen(w, r, err)
+
+		return
+	}
+
+	if !seen.Has(id) ||
+		!slices.ContainsFunc(rt.printers.Printers(), func(p follow.Printer) bool { return p.ID == id }) {
 		refuse(w, r, PrinterNotFound.New("no printer "+id).With(fault.StringParam("device_id", id)))
 
 		return
@@ -1182,7 +1413,7 @@ func (rt *Routes) setOwner(w http.ResponseWriter, r *http.Request) {
 // people answers everybody the module knows: the server's directory when it
 // lists anybody, and everybody seen in the audit trail or on the page.
 func (rt *Routes) people(w http.ResponseWriter, r *http.Request) {
-	who, restricted := rt.own(r)
+	_, restricted := rt.own(r)
 
 	again := false
 
@@ -1228,11 +1459,25 @@ func (rt *Routes) people(w http.ResponseWriter, r *http.Request) {
 		Name    string `json:"name"`
 	}
 
+	// A person who operates the module and is no administrator is told the
+	// people of the printers the server shows them: whoever a print there
+	// is attributed to and whoever its prints default to. Nobody is told of
+	// a person only for having opened the page.
+	var known map[string]bool
+
+	if !restricted && !rt.administrator(r) {
+		if known, err = rt.peopleOf(r); err != nil {
+			rt.unseen(w, r, err)
+
+			return
+		}
+	}
+
 	out := make([]personBody, 0, len(seen))
 
 	for _, p := range seen {
 		// A person who sees only their own prints is told only of themselves.
-		if restricted && p.Subject != who {
+		if (restricted || (known != nil && !known[p.Subject])) && p.Subject != rt.who(r) {
 			continue
 		}
 
@@ -1240,6 +1485,32 @@ func (rt *Routes) people(w http.ResponseWriter, r *http.Request) {
 	}
 
 	answer(w, http.StatusOK, map[string]any{"people": out})
+}
+
+// peopleOf answers the people of the printers the caller is shown.
+func (rt *Routes) peopleOf(r *http.Request) (map[string]bool, error) {
+	seen, err := rt.seen(r, false)
+	if err != nil {
+		return nil, err
+	}
+
+	known, err := rt.store.SubjectsOn(r.Context(), seen)
+	if err != nil {
+		return nil, err
+	}
+
+	owners, err := rt.store.PrinterDefaults(r.Context())
+	if err != nil {
+		return nil, err
+	}
+
+	for device, owner := range owners {
+		if seen.Has(device) {
+			known[owner] = true
+		}
+	}
+
+	return known, nil
 }
 
 // The export is answered a page of prints at a time. The host holds a whole
@@ -1288,7 +1559,7 @@ func (rt *Routes) export(w http.ResponseWriter, r *http.Request) {
 	if f.Offset == 0 {
 		_ = out.Write([]string{
 			"job_id", "ended", "printer", "file", "outcome", "person", "attribution", "charge_to", "review",
-			"tool", "material", "source", "mm", "grams", "price_per_kg", "cost", "currency", "brand", "product", "group", "color", "spool",
+			"tool", "material", "source", "mm", "grams", "price_per_kg", "cost", "currency", "brand", "product", "group", "color", "spool", "note",
 		})
 	}
 
@@ -1332,7 +1603,7 @@ func writeJob(out *csv.Writer, j ledger.Job) {
 	}
 
 	if len(j.Lines) == 0 {
-		_ = out.Write(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", ""))
+		_ = out.Write(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", "", ""))
 
 		return
 	}
@@ -1347,7 +1618,7 @@ func writeJob(out *csv.Writer, j ledger.Job) {
 		_ = out.Write(append(head[:len(head):len(head)],
 			safe(l.Tool), safe(l.Material), safe(string(l.Source)),
 			strconv.FormatFloat(l.MM, 'f', 1, 64), strconv.FormatFloat(l.Grams, 'f', 2, 64),
-			price, cost, safe(l.Currency), safe(l.Brand), safe(l.Name), safe(j.GroupName), safe(l.Color), safe(l.SpoolID)))
+			price, cost, safe(l.Currency), safe(l.Brand), safe(l.Name), safe(j.GroupName), safe(l.Color), safe(l.SpoolID), safe(l.Note)))
 	}
 }
 

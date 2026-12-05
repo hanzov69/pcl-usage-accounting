@@ -92,7 +92,11 @@
           },
           "sees_all": {
             "type": "boolean",
-            "description": "Whether the caller sees everybody's prints. false means they see only their own, and the counts below are zero."
+            "description": "Whether the caller sees everybody's prints on the printers the server shows them, and not only their own. It does not say they see every printer. false means they see only their own prints, and the counts below are zero."
+          },
+          "administrator": {
+            "type": "boolean",
+            "description": "Whether the caller may configure the extensions. Only such a person changes the filament of a line that already has a price, is told everybody by GET /people, and is shown other people's prints on a printer the server no longer has."
           },
           "price_rules": {
             "type": "integer",
@@ -123,6 +127,7 @@
           "failed_policy",
           "principal",
           "sees_all",
+          "administrator",
           "price_rules",
           "unpriced_grams",
           "pending_review",
@@ -284,6 +289,10 @@
           "currency": {
             "type": "string",
             "description": "The currency code the cost is in."
+          },
+          "note": {
+            "type": "string",
+            "description": "The note of the price rule that priced the line, as it reads now."
           }
         },
         "required": [
@@ -738,6 +747,11 @@
             "type": "string",
             "format": "date-time",
             "description": "When it was taken out of force. Absent for a rule in force."
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "What a person wrote to tell this filament from another of the same maker and product, such as Galaxy Black beside Jet Black. It matches nothing and prices nothing."
           }
         },
         "required": [
@@ -804,6 +818,11 @@
             "minimum": 0,
             "description": "The price of one kilogram, in millionths of the currency unit: 0 for a free filament, or from 1000 to 1000000000000. A price is kept per gram in whole millionths, so one between 1 and 999 would be kept as nothing and is refused.",
             "maximum": 1000000000000
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "What a person wrote to tell this filament from another of the same maker and product, such as Galaxy Black beside Jet Black. It matches nothing and prices nothing. Left out, a rule that replaces one keeps the note of the rule it replaces."
           }
         },
         "required": [
@@ -924,6 +943,20 @@
         "required": [
           "people"
         ]
+      },
+      "RuleNote": {
+        "type": "object",
+        "required": [
+          "note"
+        ],
+        "properties": {
+          "note": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "The note, one line of at most 100 characters. Empty takes the note away."
+          }
+        },
+        "description": "The note of a price rule."
       }
     },
     "responses": {
@@ -941,7 +974,7 @@
   },
   "info": {
     "title": "usage-accounting",
-    "version": "0.1.0",
+    "version": "0.1.2",
     "description": "The routes usage-accounting serves. Every path is relative to the mount the host assigns, and the host serves this document rebased under it at \u003cmount\u003e/openapi.json. Money is a whole number of micros, millionths of the currency unit."
   },
   "openapi": "3.1.0",
@@ -950,7 +983,7 @@
       "put": {
         "operationId": "claim-print",
         "summary": "Say who a print belongs to",
-        "description": "For another extension, such as a queue, that starts prints for people: the audit trail names the extension, and this names the person. Name the print by exactly one of job_id, command_id and device_id; device_id claims the next print on that printer. A print that ended within the last 24 hours is reassigned at once, unless the audit trail named a person for it or an administrator assigned it. One that ended earlier is left as it is. Otherwise the claim waits for the print to end. A claim is used once and is dropped after seven days. At most 1,000 claims wait at once: a new one past that is refused with TOO_MANY_CLAIMS, and one that replaces a waiting claim is still taken. The person is listed by GET /people once the claim is used on a print, not when it is made. This is the one change another extension may make. The host asks no permission of an extension that calls, so the module holds the claim to this shape itself. A person needs operate_resource on the module's instance.",
+        "description": "For another extension, such as a queue, that starts prints for people: the audit trail names the extension, and this names the person. A claim is tied to its caller: it counts only for a print the server's audit trail says the caller itself started. A call the host names no caller for is refused with CALLER_UNKNOWN. A claim on a print or a command the audit trail names somebody else for, or nobody, is refused with NOT_YOUR_PRINT. Name the print by exactly one of job_id, command_id and device_id; device_id claims the caller's next print on that printer. A print that ended within the last 24 hours is reassigned at once, unless the audit trail named a person for it or an administrator assigned it. One that ended earlier is left as it is. Otherwise the claim waits for the print to end, and is then read only if the caller started that print. Each caller's claims are its own: one caller's claim never replaces or uses up another's. A claim is used once and is dropped after seven days. At most 1,000 claims of one caller wait at once: a new one past that is refused with TOO_MANY_CLAIMS, and one that replaces a waiting claim is still taken. The person is listed by GET /people once the claim is used on a print, not when it is made. This is the one change another extension may make. The host asks no permission of an extension that calls, so the module holds the claim to this shape itself. The module reads the audit trail only of printers it was granted view_audit on, so no print on another printer can be claimed. A person needs operate_resource on the module's instance.",
         "requestBody": {
           "required": true,
           "content": {
@@ -982,7 +1015,7 @@
       "get": {
         "operationId": "export-jobs",
         "summary": "The prints as CSV",
-        "description": "The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown, newest first. It is answered a page of prints at a time, since the host relays no answer over one mebibyte: ask with offset 0, then on by limit, until a page comes back empty. The heading row is on the page at offset 0 only, so the pages put end to end are one file. A page that would not fit one answer is refused with PAGE_TOO_LARGE: ask again with a smaller limit. A cell of text that begins with =, +, -, @, a tab or a carriage return has an apostrophe put in front, so a spreadsheet does not read it as a formula. The host takes view_resource on the module's instance before this is called.",
+        "description": "The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown, newest first. The last column, note, is the note of the price rule that priced the line. It is answered a page of prints at a time, since the host relays no answer over one mebibyte: ask with offset 0, then on by limit, until a page comes back empty. The heading row is on the page at offset 0 only, so the pages put end to end are one file. A page that would not fit one answer is refused with PAGE_TOO_LARGE: ask again with a smaller limit. A cell of text that begins with =, +, -, @, a tab or a carriage return has an apostrophe put in front, so a spreadsheet does not read it as a formula. The answer is drawn only from the printers the server lists for the caller, asked of the host with the caller as the principal: a print on a printer the caller may not see is not in it. A print on a printer the server no longer has is answered to the person it is attributed to, and otherwise only to a person who may configure the module. When the host cannot say which printers the caller may see, the call is refused with ACCESS_UNKNOWN. The host takes view_resource on the module's instance before this is called.",
         "parameters": [
           {
             "name": "from",
@@ -1126,7 +1159,7 @@
       "post": {
         "operationId": "refresh-groups",
         "summary": "Give earlier prints a group",
-        "description": "Gives every settled print that has no group the group its person is in now, as the groups extension answers it. A print that already has a group keeps it, since the group a print was made under is history. It is what to run after installing the groups extension or after first putting people in groups. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.",
+        "description": "Gives every settled print that has no group the group its person is in now, as the groups extension answers it. Only prints on the printers the server lists for the caller are given one. A print that already has a group keeps it, since the group a print was made under is history. It is what to run after installing the groups extension or after first putting people in groups. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.",
         "responses": {
           "200": {
             "description": "How many prints were given a group.",
@@ -1148,7 +1181,7 @@
       "get": {
         "operationId": "list-jobs",
         "summary": "One page of prints",
-        "description": "The prints the filter matches, newest first, with what each consumed and cost. A caller who may not operate the module is answered only their own prints, on this route and on every other report. The host takes view_resource on the module's instance before this is called.",
+        "description": "The prints the filter matches, newest first, with what each consumed and cost. A caller who may not operate the module is answered only their own prints, on this route and on every other report. The answer is drawn only from the printers the server lists for the caller, asked of the host with the caller as the principal: a print on a printer the caller may not see is not in it. A print on a printer the server no longer has is answered to the person it is attributed to, and otherwise only to a person who may configure the module. When the host cannot say which printers the caller may see, the call is refused with ACCESS_UNKNOWN. The host takes view_resource on the module's instance before this is called.",
         "parameters": [
           {
             "name": "from",
@@ -1284,7 +1317,7 @@
       "get": {
         "operationId": "read-job",
         "summary": "One print",
-        "description": "One print with what it consumed and every change a person made to it. An id the ledger does not hold is refused with JOB_NOT_FOUND. The host takes view_resource on the module's instance before this is called.",
+        "description": "One print with what it consumed and every change a person made to it. An id the ledger does not hold is refused with JOB_NOT_FOUND, and so is a print on a printer the server does not list for the caller. The host takes view_resource on the module's instance before this is called.",
         "parameters": [
           {
             "name": "id",
@@ -1358,7 +1391,7 @@
       "put": {
         "operationId": "set-line-material",
         "summary": "Say which filament a print consumed",
-        "description": "Records which filament one line of a settled print consumed, which a printer does not report, and prices the line again by the rule that now matches. The change is recorded with who made it. Empty names put the line back to what the printer reported. A line the print does not have is refused with LINE_NOT_FOUND. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.",
+        "description": "Records which filament one line of a settled print consumed, which a printer does not report, and prices the line by the rule that now matches. A line no rule has priced may be named by any person who operates the module, and is priced once. A line that already has a price is changed only by a person who may configure the module: anybody else is refused with PRICED_LINE, so what a print cost is not changed by an operator. The filament before and after, and what the line cost before and after, are recorded with who made the change, and GET /jobs/{id} answers them. Empty names put the line back to what the printer reported. A line the print does not have is refused with LINE_NOT_FOUND. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.",
         "parameters": [
           {
             "name": "id",
@@ -1411,7 +1444,7 @@
       "get": {
         "operationId": "list-people",
         "summary": "The people the module knows",
-        "description": "The people of the server when its directory lists them, and everybody the module has seen start a print or open its page. The host takes view_resource on the module's instance before this is called.",
+        "description": "The people of the server when its directory lists them, and everybody the module has seen start a print or open its page. Everybody is answered only to a person who may configure the module. A person who operates it is answered the people of the printers the server lists for them: whoever a print there is attributed to, whoever its prints default to, and themselves. Anybody else is answered themselves. The host takes view_resource on the module's instance before this is called.",
         "responses": {
           "200": {
             "description": "The people.",
@@ -1500,7 +1533,7 @@
       "post": {
         "operationId": "apply-prices",
         "summary": "Price the unpriced lines",
-        "description": "Gives every line no rule had priced the price the book holds for it now. It is what to run after writing the first prices, since prints made before then were recorded without one. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.",
+        "description": "Gives every line no rule had priced, on the printers the server lists for the caller, the price the book holds for it now. A line that has a price is never changed. It is what to run after writing the first prices, since prints made before then were recorded without one. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.",
         "responses": {
           "200": {
             "description": "How many lines were priced.",
@@ -1519,6 +1552,48 @@
       }
     },
     "/api/v1/modules/com.github.aux.hanzov69.pcl-usage-accounting/prices/{id}": {
+      "patch": {
+        "operationId": "note-price",
+        "summary": "Write the note of a price rule",
+        "description": "Writes what a person says to tell this filament from another of the same maker and product. It changes no price and no print's cost. The note is shown on the rule and on every line the rule priced, and the export carries it. A rule in force or retired may be noted. A rule the book never held is refused with RULE_NOT_FOUND. The host takes operate_resource on the module's instance before a person's call. Another extension's call is refused with PEOPLE_ONLY, and a person who does not operate the module with OPERATOR_ONLY.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The rule's id.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleNote"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The note as it was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleNote"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Refused"
+          }
+        }
+      },
       "delete": {
         "operationId": "retire-price",
         "summary": "Retire a price rule",
@@ -1549,7 +1624,7 @@
       "get": {
         "operationId": "list-printers",
         "summary": "The printers and their default owners",
-        "description": "Every printer the module follows, with the person its prints belong to when nobody is named for one. A caller who may not operate the module is answered only the printers their own prints were made on, without the default owners. The host takes view_resource on the module's instance before this is called.",
+        "description": "Every printer the module follows that the server lists for the caller, with the person its prints belong to when nobody is named for one. A caller who may not operate the module is answered only the printers their own prints were made on, without the default owners. The host takes view_resource on the module's instance before this is called.",
         "responses": {
           "200": {
             "description": "The printers.",
@@ -1614,7 +1689,7 @@
       "get": {
         "operationId": "read-status",
         "summary": "What the module runs on",
-        "description": "The settings in force and what an administrator still has to set up: prices, reviews and prints attributed to nobody. The host takes view_resource on the module's instance before this is called.",
+        "description": "The settings in force and what an administrator still has to set up: prices, reviews and prints attributed to nobody, counted over the printers the server lists for the caller. The host takes view_resource on the module's instance before this is called.",
         "responses": {
           "200": {
             "description": "The status.",
@@ -1636,7 +1711,7 @@
       "get": {
         "operationId": "read-summary",
         "summary": "Usage and cost by person, printer or material",
-        "description": "The settled prints the filter matches, grouped by one dimension, costliest first. A summary by group counts a print under the group its person was in when it ended. A summary by material counts a print once per material it consumed. The host takes view_resource on the module's instance before this is called.",
+        "description": "The settled prints the filter matches, grouped by one dimension, costliest first. A summary by group counts a print under the group its person was in when it ended. A summary by material counts a print once per material it consumed. The answer is drawn only from the printers the server lists for the caller, asked of the host with the caller as the principal: a print on a printer the caller may not see is not in it. A print on a printer the server no longer has is answered to the person it is attributed to, and otherwise only to a person who may configure the module. When the host cannot say which printers the caller may see, the call is refused with ACCESS_UNKNOWN. The host takes view_resource on the module's instance before this is called.",
         "parameters": [
           {
             "name": "by",

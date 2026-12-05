@@ -92,19 +92,13 @@ type Settings struct {
 }
 
 // Recorded is what the follower tells other modules when a print is entered
-// in the ledger.
+// in the ledger: that the print is there, and nothing of it. The host
+// delivers an event to everybody who may view the module, whichever printers
+// they may see, so the person, the printer and the cost are not in it. A
+// listener reads them from GET /jobs/{id}, which answers each caller only
+// what that caller may see.
 type Recorded struct {
-	JobID      string  `json:"job_id"`
-	DeviceID   string  `json:"device_id"`
-	Subject    string  `json:"subject"`
-	ChargeTo   string  `json:"charge_to"`
-	Outcome    string  `json:"outcome"`
-	Grams      float64 `json:"grams"`
-	CostMicros int64   `json:"cost_micros"`
-	Currency   string  `json:"currency"`
-	// Unpriced says some of what the print consumed has no price yet, so
-	// CostMicros leaves it out.
-	Unpriced bool `json:"unpriced"`
+	JobID string `json:"job_id"`
 }
 
 // Follower keeps every printer's state tree current from the event stream
@@ -773,9 +767,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 		return err
 	}
 
-	recorded := Recorded{
-		JobID: data.JobID, DeviceID: deviceID, Outcome: data.Outcome, Currency: settings.Currency,
-	}
+	recorded := Recorded{JobID: data.JobID}
 
 	var lines []ledger.PricedLine
 
@@ -787,12 +779,8 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 		if ok {
 			priced.Priced, priced.RuleID, priced.MicrosPerGram = true, rule.ID, rule.MicrosPerGram
 			priced.CostMicros, priced.Currency = pricing.Cost(priced.Grams, rule.MicrosPerGram), settings.Currency
-		} else {
-			recorded.Unpriced = true
 		}
 
-		recorded.Grams += priced.Grams
-		recorded.CostMicros += priced.CostMicros
 		lines = append(lines, priced)
 	}
 
@@ -816,7 +804,9 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 		return err
 	}
 
-	claimed, err := f.store.TakeClaim(ctx, data.JobID, commandID, deviceID, data.Started, data.Ended)
+	// Only the claim of whoever started the print is read: a queue says who
+	// its own prints are for, and nobody else's.
+	claimed, err := f.store.TakeClaim(ctx, data.JobID, commandID, deviceID, audit, data.Started, data.Ended)
 	if err != nil {
 		return err
 	}
@@ -865,7 +855,6 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 		}
 	}
 
-	recorded.Subject, recorded.ChargeTo = subject, string(target)
 	f.notify(ctx, recorded)
 
 	return nil

@@ -103,22 +103,55 @@ recorded filament has no price at all, the page says which material types are mi
 A print keeps the price it had when it ended. Changing a price affects prints from then on, and
 the old price stays on record for the prints it priced.
 
+A price can carry a **note**, a line of up to 100 characters, written when the price is added or
+with Edit afterwards. It says which filament the price is for where the names do not: Jet Black,
+Galaxy Black and Tungsten of one maker and product. The note is shown on the price, on every
+print line that price priced, in the lists, and in the export. It matches nothing and changes
+no cost, and a new price for the same filament keeps it.
+
+What a print cost is not an operator's to change afterwards:
+
+- A line that has a price keeps it. Writing, retiring or replacing a price never touches it,
+  and "price the unpriced lines" only ever fills in lines that had no price.
+- An operator can say which filament a line was only while the line has no price. That prices
+  it once.
+- Changing the filament of a line that already has a price, which changes its cost, is for an
+  administrator only: a person who may configure the extensions. Anybody else is refused with
+  `PRICED_LINE`.
+- Every such change is kept with the print: who made it, when, the filament before and after,
+  and the cost before and after. `GET /jobs/{id}` answers them. The page does not show them yet.
+
 ## Who sees what
 
 - **Everybody who can open the page sees their own prints and costs**, and nobody else's: the
   summary, the prints and the export are all narrowed to them. Of the rest they are told the
   printers their own prints were made on and the prices in force, without who wrote them. They
   are not told the other printers, the default owners, the retired prices or the Spool-Sync stock.
-- **A person who may operate the extension sees everything** and is the one who keeps the price
-  book, reassigns prints and sets default owners. Only such a person can change anything.
-- **Another extension can read and can claim a print**, and nothing more. The server asks no
-  permission of an extension an operator let call this one, so this extension decides: every
-  change but `PUT /claims` is refused to it. What it reads is narrowed as for a person who does
-  not operate the extension, to the prints attributed to the extension itself.
-- **The `recorded` event is not narrowed.** It carries the person, the printer, the grams and the
-  cost of every print. It is off until an operator allows this extension to publish. Once
-  allowed, the server delivers it to everybody who may view the extension, which includes people
-  who see only their own prints on the page. Leave it off where costs are private between people.
+- **A person who may operate the extension sees everybody's prints** and is the one who keeps
+  the price book, reassigns prints and sets default owners. Only such a person can change
+  anything.
+- **Nobody is shown a printer the server does not show them.** The summary, the prints, one
+  print, the export, the printers and the counts of what is left to do are all drawn from the
+  printers the server lists for the caller, which this extension asks the server about with the
+  caller's own name. A person who operates the extension and may see three of ten printers in
+  Prusa Connect reads those three printers' prints and costs here, and can change only those.
+  If the server cannot answer, nothing is shown (`ACCESS_UNKNOWN`).
+- **A printer the server no longer has** is on nobody's list. Its prints are shown to the person
+  each is attributed to, and otherwise only to a person who may configure the extensions: an
+  admin of the server, or somebody given Manager on "Extensions".
+- **Another extension can read and can claim a print it started**, and nothing more. The server
+  asks no permission of an extension an operator let call this one, so this extension decides:
+  every change but `PUT /claims` is refused to it, and a claim counts only for a print the
+  server's audit trail says that same extension started. What it reads is narrowed as for a
+  person who does not operate the extension, to the prints attributed to the extension itself
+  on printers the server shows it.
+- **The people.** An administrator is told everybody. A person who operates the extension is
+  told the people of the printers the server shows them: whoever a print there is attributed
+  to, whoever its prints default to, and themselves. Anybody else is told themselves.
+- **The `recorded` event says only that a print was entered**, by its id. The server delivers an
+  event to everybody who may view the extension, whichever printers they may see, so it carries
+  no person, printer, weight or cost. It is off until an operator allows this extension to
+  publish.
 - To open the page at all a person needs the Viewer role on extensions, or on the whole server.
   The Access & Groups extension sets that per person or per group, as "Extensions".
 
@@ -148,7 +181,7 @@ Until it is on the marketplace, build it and install the build:
 
 ```bash
 make release   # release/: module.yaml, ui/, one binary per platform
-prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.1 -config <your config.yaml> -from release -approve
+prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.2 -config <your config.yaml> -from release -approve
 ```
 
 `make install` does the same into a throwaway server under `bin/try` and prints how to start it.
@@ -161,8 +194,10 @@ prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.1 -config 
   routes.call". Until then prints are entered from this extension's own measurement, and there is
   no report by group.
 - Spool-Sync passes a filament's color as #RRGGBB and not as a name. A line and a price taken
-  from it show a swatch, the nearest plain color name and the number, so two close shades can
-  read the same word.
+  from it show a swatch and no color name, so two filaments of one maker and product read the
+  same but for the swatch. To tell them apart, write a note on each one's price, such as
+  "Galaxy Black": see below. The CSV export carries the number in its `color` column and the
+  note in its `note` column.
 - Changing where spools are kept never rewrites the ledger. A print keeps the figures, the names
   and the price it was entered with.
 - A print started by another extension, such as a queue, is attributed to that extension unless
@@ -186,15 +221,22 @@ your `module.yaml`, then use `routes.call`.
 
 - **Say who a print is for.** An extension that starts prints for people, such as a queue, is
   what the audit trail names. `PUT /claims` with `{"subject": "user:ana"}` and exactly one of
-  `job_id`, `command_id` or `device_id` names the person instead. `device_id` claims the next
+  `job_id`, `command_id` or `device_id` names the person instead. `device_id` claims your next
   print on that printer, which is the one to use before `device.print`, when no id exists yet. A
   print that ended within the last 24 hours is reassigned at once; otherwise the claim waits for
   it. A claim never overrides a person the audit trail named or one an administrator assigned,
   and never reassigns a print that ended more than 24 hours ago.
+  - A claim is yours alone. It counts only for a print the server's audit trail says your
+    extension started, so call `device.print` in your own name, with no principal. A claim on
+    a print somebody else started, or one started at the printer, is refused with
+    `NOT_YOUR_PRINT`. A claim made ahead waits, and is read when the print ends only if you
+    started it. Another extension's claim on the same print or printer never replaces yours.
+    This needs the audit trail: on a printer where Usage Accounting was not given the manager
+    role, no print can be claimed.
   - The subject is `user:` and the person's id as the server writes it: lower-case letters,
     digits and hyphens, 63 characters at most. Anything else is refused.
   - An id is letters, digits and `. _ : -`, 128 characters at most.
-  - At most 1,000 claims wait at once. One more is refused with `TOO_MANY_CLAIMS`. A claim is
+  - At most 1,000 of your claims wait at once. One more is refused with `TOO_MANY_CLAIMS`. A claim is
     dropped when its print ends, and after seven days. Claim shortly before the print starts.
   - The person appears in `GET /people` once the claim is used on a print, not when it is made.
 - **This is the only change an extension can make.** Every other route that is not a `GET`
@@ -203,10 +245,9 @@ your `module.yaml`, then use `routes.call`.
   narrowed as described under [Who sees what](#who-sees-what). `GET /jobs?open=only` answers the
   prints on a bed. `GET /export` answers CSV a page of prints at a time: ask with `offset` and
   `limit` until a page comes back empty. `openapi.json` describes every route.
-- **Follow the ledger.** One `recorded` event is published per print entered, with the person,
-  the printer, the grams and the cost, once the operator has allowed the module to publish. The
-  server then delivers it to everybody who may view this extension, not only to you. See
-  [Who sees what](#who-sees-what).
+- **Follow the ledger.** One `recorded` event is published per print entered, once the operator
+  has allowed the module to publish. It carries `{"job_id": "..."}` and nothing else. Read the
+  print with `GET /jobs/{id}`, which answers you only what you may see.
 
 ## Building
 

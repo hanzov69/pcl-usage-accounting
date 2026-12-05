@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
@@ -34,6 +36,82 @@ type Filter struct {
 	// Nothing matches no print at all. It is for a caller nobody vouches
 	// for, who is answered an empty report and not a refusal.
 	Nothing bool
+	// Seen narrows to the printers the caller may see. Nil narrows nothing.
+	Seen *Seen
+}
+
+// Seen is the printers a caller's reports are drawn from: the ones the
+// server shows that caller.
+type Seen struct {
+	// Devices is the printers the server lists for the caller.
+	Devices []string
+	// Gone matches as well a print on a printer the server no longer has,
+	// which is one not among Fleet. Nobody can be shown such a printer, so
+	// the server cannot answer for it.
+	Gone bool
+	// Fleet is every printer the server has now.
+	Fleet []string
+}
+
+// Has says the caller may see a print made on the printer.
+func (s *Seen) Has(deviceID string) bool {
+	if s == nil {
+		return true
+	}
+
+	for _, id := range s.Devices {
+		if id == deviceID {
+			return true
+		}
+	}
+
+	if !s.Gone {
+		return false
+	}
+
+	for _, id := range s.Fleet {
+		if id == deviceID {
+			return false
+		}
+	}
+
+	return true
+}
+
+// condition writes s as a condition on column, numbering its placeholders
+// after the n already used, and answers the values for them.
+func (s *Seen) condition(column string, n int) (string, []any) {
+	if s == nil {
+		return "1 = 1", nil
+	}
+
+	var args []any
+
+	list := func(ids []string) string {
+		marks := make([]string, 0, len(ids))
+
+		for _, id := range ids {
+			args = append(args, id)
+			marks = append(marks, "$"+strconv.Itoa(n+len(args)))
+		}
+
+		return strings.Join(marks, ", ")
+	}
+
+	shown := "1 = 0"
+	if len(s.Devices) > 0 {
+		shown = column + " IN (" + list(s.Devices) + ")"
+	}
+
+	if !s.Gone {
+		return shown, args
+	}
+
+	if len(s.Fleet) == 0 {
+		return "1 = 1", nil
+	}
+
+	return "(" + shown + " OR " + column + " NOT IN (" + list(s.Fleet) + "))", args
 }
 
 // where writes the filter as conditions on jobs j, numbering placeholders
@@ -83,6 +161,12 @@ func (f Filter) where() (string, []any) {
 
 	if f.OnlyFailed {
 		clause += " AND j.outcome <> 'finished' AND j.outcome <> ''"
+	}
+
+	if f.Seen != nil {
+		condition, values := f.Seen.condition("j.device_id", len(args))
+		clause += " AND " + condition
+		args = append(args, values...)
 	}
 
 	return clause, args
@@ -168,33 +252,80 @@ type Outstanding struct {
 	UnpricedGrams float64
 }
 
-// Outstanding counts what is left to do over the whole ledger. Each count
-// reads an index that holds only the rows it counts, so none of them grows
-// with the history. The conditions are written out and not passed as
-// values: that is what lets both engines pick those indexes.
-func (s *Store) Outstanding(ctx context.Context) (Outstanding, error) {
+// Outstanding counts what is left to do on the printers seen names, and over
+// the whole ledger for nil. Each count reads an index that holds only the
+// rows it counts, so none of them grows with the history. The conditions are
+// written out and not passed as values: that is what lets both engines pick
+// those indexes.
+func (s *Store) Outstanding(ctx context.Context, seen *Seen) (Outstanding, error) {
 	var out Outstanding
 
+	on, args := seen.condition("device_id", 0)
+
+	//nolint:gosec // on is built from fixed conditions; every value is a placeholder.
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM jobs WHERE review = 'pending' AND ended_at IS NOT NULL`).Scan(&out.PendingReview)
+		`SELECT COUNT(*) FROM jobs WHERE review = 'pending' AND ended_at IS NOT NULL AND `+on, args...).
+		Scan(&out.PendingReview)
 	if err != nil {
 		return Outstanding{}, fmt.Errorf("count the prints to review: %w", err)
 	}
 
+	//nolint:gosec // as above.
 	err = s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM jobs WHERE subject = '' AND charge_to = 'user' AND ended_at IS NOT NULL`).
+		`SELECT COUNT(*) FROM jobs WHERE subject = '' AND charge_to = 'user' AND ended_at IS NOT NULL AND `+on, args...).
 		Scan(&out.Unassigned)
 	if err != nil {
 		return Outstanding{}, fmt.Errorf("count the prints attributed to nobody: %w", err)
 	}
 
+	//nolint:gosec // as above.
 	err = s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(grams), 0) FROM usage_lines WHERE micros_per_gram IS NULL`).Scan(&out.UnpricedGrams)
+		`SELECT COALESCE(SUM(grams), 0) FROM usage_lines WHERE micros_per_gram IS NULL`+seen.ofLines(), args...).
+		Scan(&out.UnpricedGrams)
 	if err != nil {
 		return Outstanding{}, fmt.Errorf("weigh the unpriced lines: %w", err)
 	}
 
 	return out, nil
+}
+
+// ofLines narrows a query on usage_lines to the lines of prints s matches.
+// Its placeholders are numbered from $1.
+func (s *Seen) ofLines() string {
+	if s == nil {
+		return ""
+	}
+
+	on, _ := s.condition("device_id", 0)
+
+	return " AND job_id IN (SELECT job_id FROM jobs WHERE " + on + ")"
+}
+
+// SubjectsOn answers everybody a print on the printers seen names is
+// attributed to.
+func (s *Store) SubjectsOn(ctx context.Context, seen *Seen) (map[string]bool, error) {
+	on, args := seen.condition("device_id", 0)
+
+	//nolint:gosec // on is built from fixed conditions; every value is a placeholder.
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT subject FROM jobs WHERE subject <> '' AND `+on, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read the people of those printers: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	out := map[string]bool{}
+
+	for rows.Next() {
+		var subject string
+		if err = rows.Scan(&subject); err != nil {
+			return nil, fmt.Errorf("read the people of those printers: %w", err)
+		}
+
+		out[subject] = true
+	}
+
+	return out, rows.Err()
 }
 
 // DevicesOf answers the printers one person's prints were made on.
@@ -306,7 +437,8 @@ func (s *Store) fillLines(ctx context.Context, jobs []Job) error {
 	//nolint:gosec // the placeholders are only $n.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, job_id, tool, material_type, material_uuid, brand, name, color, spool_id, spool_source,
-			mm, grams, source, rule_id, micros_per_gram, cost_micros, currency
+			mm, grams, source, rule_id, micros_per_gram, cost_micros, currency,
+			COALESCE((SELECT r.note FROM price_rules r WHERE r.id = usage_lines.rule_id), '')
 		FROM usage_lines WHERE job_id IN (`+placeholders(1, len(args))+`) ORDER BY job_id, tool, id`, args...)
 	if err != nil {
 		return fmt.Errorf("read what the prints consumed: %w", err)
@@ -323,7 +455,7 @@ func (s *Store) fillLines(ctx context.Context, jobs []Job) error {
 
 		if err = rows.Scan(&l.ID, &jobID, &l.Tool, &l.Material, &l.MaterialUUID, &l.Brand, &l.Name, &l.Color,
 			&l.SpoolID, &l.SpoolSource, &l.MM, &l.Grams, &source,
-			&rule, &price, &cost, &l.Currency); err != nil {
+			&rule, &price, &cost, &l.Currency, &l.Note); err != nil {
 			return fmt.Errorf("read what the prints consumed: %w", err)
 		}
 

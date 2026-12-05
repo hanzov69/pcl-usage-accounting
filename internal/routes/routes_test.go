@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -78,13 +79,20 @@ func served(t *testing.T, db *sql.DB, people routes.Directory) (http.Handler, *l
 		},
 	})
 	settle(ledger.Settlement{
-		Start: ledger.Start{JobID: "b", DeviceID: "p2", DeviceName: "Right", DisplayName: "vase.bgcode", Started: day.Add(2 * time.Hour)},
+		Start: ledger.Start{JobID: "b", DeviceID: "p2", DeviceName: "Right", DisplayName: "vase.bgcode", CommandID: "cmd-b", Started: day.Add(2 * time.Hour)},
 		Ended: day.Add(3 * time.Hour), Outcome: "failed", Progress: 30,
 		Attribution: charge.SourceNone, ChargeTo: charge.TargetUser, Review: charge.ReviewPending,
 	})
 
-	if err = store.OpenJob(ctx, ledger.Start{JobID: "c", DeviceID: "p1", Started: day.Add(4 * time.Hour)}); err != nil {
+	if err = store.OpenJob(ctx, ledger.Start{JobID: "c", DeviceID: "p1", CommandID: "cmd-c", Started: day.Add(4 * time.Hour)}); err != nil {
 		t.Fatal(err)
+	}
+
+	// The audit trail says the queue started b and c. Nobody is named for a.
+	for _, command := range []string{"cmd-b", "cmd-c"} {
+		if err = store.Authorized(ctx, command, "sink:queue"); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	handler := routes.New(store,
@@ -411,10 +419,12 @@ func TestTheExportIsOneRowPerLine(t *testing.T) {
 	})
 }
 
-func TestAnotherExtensionClaimsAPrint(t *testing.T) {
+func TestAnExtensionClaimsOnlyThePrintsItStarted(t *testing.T) {
 	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
 		h, store := served(t, db, nil)
 		ctx := context.Background()
+
+		const other = "sink:other"
 
 		var claimed struct {
 			Applied bool   `json:"applied"`
@@ -422,8 +432,52 @@ func TestAnotherExtensionClaimsAPrint(t *testing.T) {
 			JobID   string `json:"job_id"`
 		}
 
-		// The print that already ended, attributed to nobody, is reassigned at once.
-		call(t, h, http.MethodPut, "/claims", `{"subject":"user:bo","job_id":"b"}`, &claimed)
+		put := func(who, body string) *httptest.ResponseRecorder {
+			return callAs(t, h, who, http.MethodPut, "/claims", body, nil)
+		}
+
+		// A caller the host named nobody for is refused.
+		refused(t, put("", `{"subject":"user:bo","job_id":"b"}`), http.StatusForbidden, "CALLER_UNKNOWN")
+
+		// The queue started b and c. Nobody else may say who they are for:
+		// not another extension, and not a person, who has the page for it.
+		for _, who := range []string{other, operator, "user:bo"} {
+			for _, body := range []string{
+				`{"subject":"user:bo","job_id":"b"}`,
+				`{"subject":"user:bo","job_id":"c"}`,
+				`{"subject":"user:bo","command_id":"cmd-b"}`,
+				`{"subject":"user:bo","command_id":"cmd-c"}`,
+			} {
+				refused(t, put(who, body), http.StatusForbidden, "NOT_YOUR_PRINT")
+			}
+		}
+
+		// Nobody is named for the start of a, so nobody may claim it, the
+		// queue included.
+		refused(t, put(queue, `{"subject":"user:bo","job_id":"a"}`), http.StatusForbidden, "NOT_YOUR_PRINT")
+
+		if job, _ := store.Job(ctx, "b"); job.Subject != "" {
+			t.Fatalf("a refused claim reassigned print b to %q", job.Subject)
+		}
+
+		// The other extension's claims on what is still to come wait, and
+		// are never read for a print the queue started.
+		for _, body := range []string{
+			`{"subject":"user:eve","job_id":"x"}`,
+			`{"subject":"user:eve","command_id":"cmd-9"}`,
+			`{"subject":"user:eve","device_id":"p1"}`,
+			`{"subject":"user:eve","device_id":"p2"}`,
+		} {
+			callAs(t, h, other, http.MethodPut, "/claims", body, &claimed)
+
+			if claimed.Applied || !claimed.Pending {
+				t.Errorf("%s answered %+v", body, claimed)
+			}
+		}
+
+		// The queue's claim on the print it started, which ended attributed
+		// to nobody, is used at once.
+		callAs(t, h, queue, http.MethodPut, "/claims", `{"subject":"user:bo","job_id":"b"}`, &claimed)
 
 		if !claimed.Applied || claimed.Pending || claimed.JobID != "b" {
 			t.Fatalf("the claim on a settled print answered %+v", claimed)
@@ -434,20 +488,13 @@ func TestAnotherExtensionClaimsAPrint(t *testing.T) {
 			t.Errorf("the claimed print reads %s, %s", job.Subject, job.Attribution)
 		}
 
-		// A person the audit trail named is not overwritten.
-		call(t, h, http.MethodPut, "/claims", `{"subject":"user:bo","job_id":"a"}`, &claimed)
-
-		if claimed.Applied || claimed.Pending {
-			t.Errorf("the claim on an audited print answered %+v", claimed)
-		}
-
-		// The print on the bed, an unknown command and a printer: each waits.
+		// Its print on the bed, a command not seen yet and a printer: each waits.
 		for _, body := range []string{
 			`{"subject":"user:bo","job_id":"c"}`,
 			`{"subject":"user:cy","command_id":"cmd-9"}`,
 			`{"subject":"user:di","device_id":"p2"}`,
 		} {
-			call(t, h, http.MethodPut, "/claims", body, &claimed)
+			callAs(t, h, queue, http.MethodPut, "/claims", body, &claimed)
 
 			if claimed.Applied || !claimed.Pending {
 				t.Errorf("%s answered %+v", body, claimed)
@@ -456,21 +503,26 @@ func TestAnotherExtensionClaimsAPrint(t *testing.T) {
 
 		at := day.Add(25 * time.Hour)
 
-		for _, c := range []struct{ job, command, device, want string }{
-			{"c", "", "p1", "user:bo"},
-			{"x", "cmd-9", "p1", "user:cy"},
-			{"y", "", "p2", "user:di"},
-			{"z", "", "p2", ""},
+		// Each print is given the claim of whoever started it, and no other.
+		for _, c := range []struct{ job, command, device, by, want string }{
+			{"n", "", "p1", "", ""},
+			{"n", "", "p1", "user:ana", ""},
+			{"c", "", "p1", queue, "user:bo"},
+			{"x", "cmd-9", "p9", queue, "user:cy"},
+			{"x", "cmd-9", "p9", other, "user:eve"},
+			{"y", "", "p2", queue, "user:di"},
+			{"z", "", "p2", queue, ""},
+			{"z", "", "p2", other, "user:eve"},
 		} {
-			got, err := store.TakeClaim(ctx, c.job, c.command, c.device, at.Add(-time.Hour), at)
+			got, err := store.TakeClaim(ctx, c.job, c.command, c.device, c.by, at.Add(-time.Hour), at)
 			if err != nil || got != c.want {
-				t.Errorf("the claim for %s is %q, %v; want %q", c.job, got, err, c.want)
+				t.Errorf("the claim for %s started by %q is %q, %v; want %q", c.job, c.by, got, err, c.want)
 			}
 		}
 
-		refused(t, call(t, h, http.MethodPut, "/claims", `{"subject":"sink:queue","job_id":"b"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
-		refused(t, call(t, h, http.MethodPut, "/claims", `{"subject":"user:bo"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
-		refused(t, call(t, h, http.MethodPut, "/claims", `{"subject":"user:bo","job_id":"b","device_id":"p1"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, put(queue, `{"subject":"sink:queue","job_id":"b"}`), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, put(queue, `{"subject":"user:bo"}`), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, put(queue, `{"subject":"user:bo","job_id":"b","device_id":"p1"}`), http.StatusBadRequest, "INVALID_REQUEST")
 	})
 }
 
@@ -570,15 +622,24 @@ func TestPrintsAreCountedUnderGroups(t *testing.T) {
 }
 
 // gate is the host's answer to what a person may do: admin operates this
-// kind of module, and nobody else does.
+// kind of module and may configure it, lee operates it, and nobody else
+// does either.
 type gate struct{}
 
 func (gate) Check(_ context.Context, p accessapi.CheckParams) (accessapi.Decision, error) {
-	if p.Action != "operate_resource" || p.ObjectType != "resource_kind" || p.ObjectID != "sink" {
+	if p.ObjectType != "resource_kind" || p.ObjectID != "sink" {
 		return accessapi.Decision{}, errors.New("an unexpected question")
 	}
 
-	return accessapi.Decision{Allowed: p.Subject == "user:admin"}, nil
+	switch p.Action {
+	case "operate_resource":
+		// lee operates the module and is no administrator of the server.
+		return accessapi.Decision{Allowed: p.Subject == "user:admin" || p.Subject == "user:lee"}, nil
+	case "configure_resource":
+		return accessapi.Decision{Allowed: p.Subject == "user:admin"}, nil
+	}
+
+	return accessapi.Decision{}, errors.New("an unexpected question")
 }
 
 // as makes the call the host would make for one person.
@@ -749,5 +810,99 @@ func TestAPriceIsWrittenForAFilamentTheSpoolExtensionHolds(t *testing.T) {
 		if len(status.UnpricedTypes) != 1 || status.UnpricedTypes[0] != "PETG" {
 			t.Errorf("the unpriced types read %v", status.UnpricedTypes)
 		}
+	})
+}
+
+// TestAPriceCarriesANoteThatTellsOneFilamentFromAnother: two filaments of one
+// maker and product read the same by their names. The note is shown on the
+// rule and on the lines it priced, stays when the price changes, and changes
+// no cost.
+func TestAPriceCarriesANoteThatTellsOneFilamentFromAnother(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, _ := served(t, db, nil)
+
+		type rule struct {
+			ID   int64  `json:"id"`
+			Note string `json:"note"`
+			Type string `json:"type"`
+		}
+
+		var added rule
+
+		call(t, h, http.MethodPost, "/prices", `{"type":"PETG","micros_per_kg":30000000,"note":" Galaxy Black "}`, &added)
+
+		if added.Note != "Galaxy Black" {
+			t.Fatalf("the rule was added with the note %q", added.Note)
+		}
+
+		// The line of print a that nothing priced is priced by it, and reads its note.
+		call(t, h, http.MethodPost, "/prices/apply", "", nil)
+
+		noteOf := func() (string, int64) {
+			var detail struct {
+				Job struct {
+					Lines []struct {
+						Tool string `json:"tool"`
+						Note string `json:"note"`
+						Cost int64  `json:"cost_micros"`
+					} `json:"lines"`
+				} `json:"job"`
+			}
+
+			call(t, h, http.MethodGet, "/jobs/a", "", &detail)
+
+			for _, l := range detail.Job.Lines {
+				if l.Tool == "1" {
+					return l.Note, l.Cost
+				}
+			}
+
+			return "", 0
+		}
+
+		note, cost := noteOf()
+		if note != "Galaxy Black" || cost == 0 {
+			t.Fatalf("the line reads the note %q and costs %d", note, cost)
+		}
+
+		// The note is rewritten without a new rule, and the cost stays.
+		if rec := call(t, h, http.MethodPatch, "/prices/"+strconv.FormatInt(added.ID, 10), `{"note":"Jet Black"}`, nil); rec.Code != http.StatusOK {
+			t.Fatalf("writing the note answered %d: %s", rec.Code, rec.Body)
+		}
+
+		if again, same := noteOf(); again != "Jet Black" || same != cost {
+			t.Errorf("after the note changed the line reads %q and costs %d, was %d", again, same, cost)
+		}
+
+		// A new price for the same filament keeps the note.
+		var replaced rule
+
+		call(t, h, http.MethodPost, "/prices", `{"type":"PETG","micros_per_kg":40000000}`, &replaced)
+
+		if replaced.ID == added.ID || replaced.Note != "Jet Black" {
+			t.Errorf("the rule that replaced it reads %+v", replaced)
+		}
+
+		// The export carries it in its last column.
+		rows, err := csv.NewReader(call(t, h, http.MethodGet, "/export", "", nil).Body).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		found := false
+
+		for _, row := range rows[1:] {
+			found = found || row[len(row)-1] == "Jet Black"
+		}
+
+		if last := rows[0][len(rows[0])-1]; last != "note" || !found {
+			t.Errorf("the export's last column is %q, and the note is in it: %v", last, found)
+		}
+
+		refused(t, call(t, h, http.MethodPatch, "/prices/9999", `{"note":"x"}`, nil), http.StatusNotFound, "RULE_NOT_FOUND")
+		refused(t, call(t, h, http.MethodPatch, "/prices/"+strconv.FormatInt(added.ID, 10),
+			`{"note":"`+strings.Repeat("n", 101)+`"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
+		refused(t, call(t, h, http.MethodPost, "/prices", `{"type":"PLA","micros_per_kg":30000000,"note":"a\nb"}`, nil),
+			http.StatusBadRequest, "INVALID_REQUEST")
 	})
 }

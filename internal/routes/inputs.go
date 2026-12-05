@@ -22,6 +22,8 @@ const (
 	maxKey = 128
 	// maxName is a maker, a product line, a material type or a filament id.
 	maxName = 100
+	// maxPriceNote is what a person writes to tell one filament from another.
+	maxPriceNote = 100
 	// maxNote is why a print was changed.
 	maxNote = 500
 )

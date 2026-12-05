@@ -229,9 +229,11 @@ func TestAPrintIsMeteredPricedAndAttributed(t *testing.T) {
 			t.Errorf("the PETG line reads %+v", petg)
 		}
 
-		if len(told) != 1 || told[0].JobID != "job-1" || told[0].Subject != "user:ana" || !told[0].Unpriced ||
-			told[0].CostMicros != pla.CostMicros || math.Abs(told[0].Grams-pla.Grams-petg.Grams) > 1e-9 {
-			t.Errorf("other modules were told %+v", told)
+		// Other modules are told that the print is in the ledger, and
+		// nothing of whose it is or what it cost: the event reaches people
+		// who may not see the printer.
+		if said, _ := json.Marshal(told); string(said) != `[{"job_id":"job-1"}]` {
+			t.Errorf("other modules were told %s", said)
 		}
 
 		if cursor, _ := store.Value(ctx, "stream.cursor"); cursor != "c3" {
@@ -401,6 +403,14 @@ func TestAPrintAQueueStartedGoesToThePersonItClaimedFor(t *testing.T) {
 				// The queue said whose the next print on p1 is. It said nothing about p2.
 				if err := s.PutClaim(context.Background(), ledger.ClaimDevice, "p1", "user:ana", "sink:simple-queue"); err != nil {
 					t.Fatal(err)
+				}
+
+				// Another extension claimed the next print on both printers.
+				// It started neither, so its word is not taken for either.
+				for _, device := range []string{"p1", "p2"} {
+					if err := s.PutClaim(context.Background(), ledger.ClaimDevice, device, "user:mal", "sink:other"); err != nil {
+						t.Fatal(err)
+					}
 				}
 			},
 			busapi.Window{Events: append(print("p1", "j1", "c1"), print("p2", "j2", "c2")...)},

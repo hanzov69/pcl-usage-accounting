@@ -97,7 +97,7 @@ var (
 	// another extension. An extension may read, and it may claim a print.
 	PeopleOnly = fault.Register(faultDomain, "PEOPLE_ONLY", http.StatusForbidden, fault.Document(
 		"Only a person may make this change",
-		"An extension may read the ledger and may say who a print is for with PUT /claims. Every other change is made by a person who operates the module.",
+		"An extension may read the ledger and may say who a print it started is for with PUT /claims. Every other change is made by a person who operates the module.",
 		fault.RetryNever,
 		fault.ShowDetail,
 	))
@@ -106,6 +106,37 @@ var (
 	OperatorOnly = fault.Register(faultDomain, "OPERATOR_ONLY", http.StatusForbidden, fault.Document(
 		"Only a person who operates the module may make this change",
 		"Ask an administrator for the operator role on extensions, or to make the change.",
+		fault.RetryNever,
+		fault.ShowDetail,
+	))
+	// CallerUnknown is a claim made by a caller the host named nobody for.
+	CallerUnknown = fault.Register(faultDomain, "CALLER_UNKNOWN", http.StatusForbidden, fault.Document(
+		"The server did not say who is calling",
+		"Make the claim through the server, as the extension that started the print.",
+		fault.RetryNever,
+		fault.ShowDetail,
+	))
+	// NotYourPrint is a claim on a print the audit trail does not say the
+	// caller started.
+	NotYourPrint = fault.Register(faultDomain, "NOT_YOUR_PRINT", http.StatusForbidden, fault.Document(
+		"The caller did not start that print",
+		"A claim is taken only from whoever the server's audit trail says started the print. An administrator can reassign any print on the Accounting page.",
+		fault.RetryNever,
+		fault.ShowDetail,
+	))
+	// AccessUnknown is a read for which the server could not say which
+	// printers the caller may see.
+	AccessUnknown = fault.Register(faultDomain, "ACCESS_UNKNOWN", http.StatusServiceUnavailable, fault.Document(
+		"The server could not say which printers you may see",
+		"Try the same request again in a moment.",
+		fault.RetryAllowed,
+		fault.ShowDetail,
+	))
+	// PricedLine is a change to the filament of a line that already has a
+	// price, asked by a person who is not an administrator.
+	PricedLine = fault.Register(faultDomain, "PRICED_LINE", http.StatusForbidden, fault.Document(
+		"That line already has a price",
+		"What a print cost is changed only by a person who may configure the extensions. Ask an administrator to make the correction.",
 		fault.RetryNever,
 		fault.ShowDetail,
 	))

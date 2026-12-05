@@ -24,6 +24,7 @@
 //	GET    /filaments             the filaments the spool extension holds, to write a price for
 //	GET    /prices                the price book
 //	POST   /prices                add a price rule
+//	PATCH  /prices/{id}           write the note of a price rule
 //	DELETE /prices/{id}           retire a price rule
 //	POST   /prices/apply          price the lines recorded before a price existed
 //	GET    /printers              the printers, with each one's default owner
@@ -289,7 +290,7 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 
 				opened.swap(db,
 					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log).
-						WithFilaments(spoolsOf),
+						WithFilaments(spoolsOf).WithFleet(deviceapi.NewClient(conn)),
 					follower.Run)
 
 				fmt.Fprintf(os.Stderr, "%s keeps its ledger in %s at schema version %d\n",

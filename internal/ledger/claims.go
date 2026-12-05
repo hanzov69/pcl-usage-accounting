@@ -32,9 +32,10 @@ const (
 	deviceClaimLead = 6 * time.Hour
 )
 
-// MaxClaims is how many claims may wait for their prints at once. A queue
-// holds a few for each printer. The bound is what keeps a program that may
-// make claims from filling the database with them.
+// MaxClaims is how many claims of one caller may wait for their prints at
+// once. A queue holds a few for each printer. The bound is what keeps a
+// program that may make claims from filling the database with them, and it
+// is each caller's own, so one cannot use up another's.
 const MaxClaims = 1000
 
 // ClaimedWithin is how long after a print ended another extension may still
@@ -57,10 +58,10 @@ func (s *Store) Claimable(j Job) bool {
 // ErrTooManyClaims reports that MaxClaims claims already wait.
 var ErrTooManyClaims = errors.New("ledger: too many claims are waiting for their prints")
 
-// PutClaim records who another extension says a print belongs to, replacing
-// an earlier claim under the same key, and prunes claims whose print never
-// came. It answers ErrTooManyClaims for a new claim when MaxClaims already
-// wait. A claim that replaces one is always taken.
+// PutClaim records who a caller says a print belongs to, replacing that
+// caller's earlier claim under the same key, and prunes claims whose print
+// never came. It answers ErrTooManyClaims for a new claim when MaxClaims of
+// the caller's already wait. A claim that replaces one is always taken.
 func (s *Store) PutClaim(ctx context.Context, kind ClaimKind, key, subject, by string) error {
 	now := s.now()
 
@@ -78,8 +79,9 @@ func (s *Store) PutClaim(ctx context.Context, kind ClaimKind, key, subject, by s
 	var waiting, held int
 
 	err = tx.QueryRowContext(ctx, `
-		SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = $1 AND key = $2 THEN 1 ELSE 0 END), 0) FROM claims`,
-		string(kind), key).Scan(&waiting, &held)
+		SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = $1 AND key = $2 THEN 1 ELSE 0 END), 0)
+		FROM claims WHERE claimed_by = $3`,
+		string(kind), key, by).Scan(&waiting, &held)
 	if err != nil {
 		return fmt.Errorf("count the claims: %w", err)
 	}
@@ -90,8 +92,8 @@ func (s *Store) PutClaim(ctx context.Context, kind ClaimKind, key, subject, by s
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO claims (kind, key, subject, claimed_by, created_at) VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (kind, key) DO UPDATE SET
-			subject = excluded.subject, claimed_by = excluded.claimed_by, created_at = excluded.created_at`,
+		ON CONFLICT (kind, key, claimed_by) DO UPDATE SET
+			subject = excluded.subject, created_at = excluded.created_at`,
 		string(kind), key, subject, by, at(now))
 	if err != nil {
 		return fmt.Errorf("record the claim on %s %s: %w", kind, key, err)
@@ -104,14 +106,22 @@ func (s *Store) PutClaim(ctx context.Context, kind ClaimKind, key, subject, by s
 	return nil
 }
 
-// TakeClaim answers who another extension claimed a print for, and empty
-// when nobody did. The most exact claim wins: on the print itself, then on
-// the command that started it, then on its printer. A claim on the printer
-// counts only when it was made before the print ended and not long before it
-// began, so a claim whose print never started is not given to a later one.
-// The claim answered is used up.
-func (s *Store) TakeClaim(ctx context.Context, jobID, commandID, deviceID string, started, ended time.Time,
+// TakeClaim answers who a print was claimed for by the caller that started
+// it, and empty when it made no claim. startedBy is who the audit trail says
+// started the print. Nobody else's claim is read, and a print the audit
+// trail names nobody for can be claimed by nobody.
+//
+// The most exact claim wins: on the print itself, then on the command that
+// started it, then on its printer. A claim on the printer counts only when
+// it was made before the print ended and not long before it began, so a
+// claim whose print never started is not given to a later one. The claim
+// answered is used up.
+func (s *Store) TakeClaim(ctx context.Context, jobID, commandID, deviceID, startedBy string, started, ended time.Time,
 ) (string, error) {
+	if startedBy == "" {
+		return "", nil
+	}
+
 	keys := []struct {
 		kind ClaimKind
 		key  string
@@ -125,7 +135,8 @@ func (s *Store) TakeClaim(ctx context.Context, jobID, commandID, deviceID string
 		var subject, created string
 
 		err := s.db.QueryRowContext(ctx,
-			`SELECT subject, created_at FROM claims WHERE kind = $1 AND key = $2`, string(k.kind), k.key).
+			`SELECT subject, created_at FROM claims WHERE kind = $1 AND key = $2 AND claimed_by = $3`,
+			string(k.kind), k.key, startedBy).
 			Scan(&subject, &created)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -143,7 +154,8 @@ func (s *Store) TakeClaim(ctx context.Context, jobID, commandID, deviceID string
 		}
 
 		if _, err = s.db.ExecContext(ctx,
-			`DELETE FROM claims WHERE kind = $1 AND key = $2`, string(k.kind), k.key); err != nil {
+			`DELETE FROM claims WHERE kind = $1 AND key = $2 AND claimed_by = $3`,
+			string(k.kind), k.key, startedBy); err != nil {
 			return "", fmt.Errorf("use the claim on %s %s: %w", k.kind, k.key, err)
 		}
 
