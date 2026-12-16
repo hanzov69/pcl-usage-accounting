@@ -1,6 +1,6 @@
 {
   "name": "usage-accounting-client",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "A typed client for the routes of module com.github.aux.hanzov69.pcl-usage-accounting, generated from its OpenAPI fragment. It binds onto a @prusa/connect client.",
   "type": "module",
   "sideEffects": false,

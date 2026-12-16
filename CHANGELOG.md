@@ -7,7 +7,7 @@ Write the entry in the same change as the code. One bullet per behaviour a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
-## Unreleased
+## 0.1.4 - beta, not yet released
 
 Works with four more extensions of the marketplace: Prusa's Print queue and Materials, Filament
 hub and Connect Power Control. Every one is optional. With none of them installed nothing

@@ -215,7 +215,7 @@ To run a build of your own instead of the marketplace's release:
 
 ```bash
 make release   # release/: module.yaml, ui/, one binary per platform
-prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.3 -config <your config.yaml> -from release -approve
+prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.4 -config <your config.yaml> -from release -approve
 ```
 
 `make install` does the same into a throwaway server under `bin/try` and prints how to start it.
