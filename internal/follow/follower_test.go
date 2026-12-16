@@ -1155,6 +1155,201 @@ func TestAPrintTheQueueStartedBelongsToWhoeverQueuedIt(t *testing.T) {
 	})
 }
 
+// slow is an extension that learns which spool a print used a while after
+// it ended: what it answers each time it is asked.
+type slow struct {
+	turns []turn
+	asked int
+}
+
+type turn struct {
+	uses  []spools.Use
+	final bool
+	gone  bool
+}
+
+func (s *slow) Named(context.Context, spools.Print) ([]spools.Use, bool, bool) {
+	at := min(s.asked, len(s.turns)-1)
+	s.asked++
+
+	return s.turns[at].uses, s.turns[at].final, !s.turns[at].gone
+}
+
+func TestTheSpoolOfAPrintIsNamedOnceTheExtensionKnowsIt(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+
+		byType, err := store.AddRule(ctx, pricing.Rule{Type: "PLA", MicrosPerGram: 20_000}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		byBrand, err := store.AddRule(ctx, pricing.Rule{Brand: "Prusament", Type: "PLA", MicrosPerGram: 30_000}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		devices := &fleet{devices: map[string]deviceapi.Device{
+			"p1": printer("p1", func(s map[string]json.RawMessage) {
+				for _, id := range []string{"0", "1"} {
+					tool(s, id, connectorapi.MaterialAbbreviation, "PLA")
+					tool(s, id, connectorapi.OdometerE, 0.0)
+					tool(s, id, connectorapi.OdometerID, 1)
+				}
+			}),
+		}}
+
+		// Nothing the first time, one spool the second, and the other the
+		// third, which is the last there is to say.
+		hub := &slow{turns: []turn{
+			{},
+			{uses: []spools.Use{{SpoolID: "7", Brand: "Prusament", Name: "Galaxy Black", ColorRGBA: "#101014", Material: "PLA", LengthMM: 2990, Source: "filament-hub"}}},
+			{final: true, uses: []spools.Use{
+				{SpoolID: "7", Brand: "Prusament", Name: "Galaxy Black", ColorRGBA: "#101014", Material: "PLA", LengthMM: 2990, Source: "filament-hub"},
+				{SpoolID: "9", Brand: "Polymaker", Name: "PolyLite", Material: "PLA", LengthMM: 505, Source: "filament-hub"},
+			}},
+		}}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		follower := follow.New(devices,
+			func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+				defer cancel()
+
+				for _, w := range []busapi.Window{
+					{Events: []json.RawMessage{envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", Started: begun})}},
+					{Telemetry: []json.RawMessage{
+						sample("p1", "0", connectorapi.OdometerE, 3000.0), sample("p1", "1", connectorapi.OdometerE, 500.0),
+					}},
+					{Events: []json.RawMessage{envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+						JobID: "j1", Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+					})}},
+				} {
+					if windowErr := onWindow(w); windowErr != nil {
+						t.Errorf("a window was refused: %v", windowErr)
+					}
+				}
+
+				return nil
+			},
+			store, func() follow.Settings { return follow.Settings{Currency: "USD", Policy: charge.PolicyChargeUser} },
+			nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).AlsoLate(nil, hub)
+
+		var (
+			held  []func(context.Context)
+			waits []time.Duration
+		)
+
+		follower.SetLater(func(_ context.Context, wait time.Duration, work func(context.Context)) {
+			waits, held = append(waits, wait), append(held, work)
+		})
+		follower.Run(runCtx)
+
+		lines := func() []ledger.PricedLine {
+			t.Helper()
+
+			job, jobErr := store.Job(ctx, "j1")
+			if jobErr != nil || len(job.Lines) != 2 {
+				t.Fatalf("the print reads %+v, %v", job.Lines, jobErr)
+			}
+
+			return job.Lines
+		}
+
+		// Entered at once from what this module measured, priced by type.
+		if l := lines(); l[0].SpoolID != "" || l[0].RuleID != byType.ID || l[1].RuleID != byType.ID || len(held) != 1 {
+			t.Fatalf("at its end the print reads %+v, with %d pieces of work waiting", l, len(held))
+		}
+
+		step := func() {
+			t.Helper()
+
+			work := held[0]
+			held = held[1:]
+			work(ctx)
+		}
+
+		// Asked, and it knows nothing yet: asked again later.
+		step()
+
+		if l := lines(); l[0].SpoolID != "" || len(held) != 1 {
+			t.Fatalf("after the first answer the print reads %+v, %d waiting", l, len(held))
+		}
+
+		// One spool is known: the line of its length takes its name, and
+		// the price for that maker's filament.
+		step()
+
+		l := lines()
+		if l[0].SpoolID != "7" || l[0].Brand != "Prusament" || l[0].Name != "Galaxy Black" || l[0].Color != "#101014" ||
+			l[0].SpoolSource != "filament-hub" || l[0].Source != usage.SourceOdometer || l[0].Grams != usage.Grams(3000, "PLA") ||
+			l[0].RuleID != byBrand.ID || l[0].CostMicros != pricing.Cost(usage.Grams(3000, "PLA"), 30_000) {
+			t.Errorf("the named line reads %+v", l[0])
+		}
+
+		if l[1].SpoolID != "" || len(held) != 1 {
+			t.Fatalf("the other line reads %+v, %d waiting", l[1], len(held))
+		}
+
+		// The rest is known, and there is no more to wait for.
+		step()
+
+		if l = lines(); l[1].SpoolID != "9" || l[1].Brand != "Polymaker" || l[1].RuleID != byType.ID || l[0].SpoolID != "7" || len(held) != 0 {
+			t.Errorf("at the last the print reads %+v, %d waiting", l, len(held))
+		}
+
+		if hub.asked != 3 || len(waits) != 3 || waits[0] >= waits[2] {
+			t.Errorf("the extension was asked %d times, after %v", hub.asked, waits)
+		}
+
+		// Who named the filament, and what it did to the cost, is on record.
+		changes, err := store.Adjustments(ctx, "j1")
+		if err != nil || len(changes) != 3 {
+			t.Fatalf("the changes read %+v, %v", changes, err)
+		}
+	})
+}
+
+func TestAPrintIsNotAskedForAgainOnceEveryLineIsNamedOrTheExtensionIsGone(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+		devices := &fleet{devices: map[string]deviceapi.Device{"p1": printer("p1", func(map[string]json.RawMessage) {})}}
+		hub := &slow{turns: []turn{{gone: true}}}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		follower := follow.New(devices,
+			func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+				defer cancel()
+
+				return onWindow(busapi.Window{Events: []json.RawMessage{
+					envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", Started: begun}),
+					envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+						JobID: "j1", Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+						FilamentUsedMM: 1200, FilamentUsedKnown: true,
+					}),
+				}})
+			},
+			store, func() follow.Settings { return follow.Settings{Currency: "USD", Policy: charge.PolicyChargeUser} },
+			nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).AlsoLate(hub)
+
+		var held []func(context.Context)
+
+		follower.SetLater(func(_ context.Context, _ time.Duration, work func(context.Context)) { held = append(held, work) })
+		follower.Run(runCtx)
+
+		for len(held) > 0 {
+			work := held[0]
+			held = held[1:]
+			work(ctx)
+		}
+
+		if hub.asked > 1 {
+			t.Errorf("an extension that is not there was asked %d times", hub.asked)
+		}
+	})
+}
+
 // flaky is a device door whose every second listing fails. The follower
 // lists once before it subscribes and once more for the first window, so
 // the stream opens each time and its first window then fails.

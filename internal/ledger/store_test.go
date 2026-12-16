@@ -646,3 +646,94 @@ func TestEarlierPrintsAreStampedWithAGroupOnce(t *testing.T) {
 		}
 	})
 }
+
+func TestALineIsNamedByAnExtensionOnlyWhileNobodyNamedIt(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		s := newStore(db)
+
+		byType, err := s.AddRule(ctx, pricing.Rule{Type: "PLA", MicrosPerGram: 20_000}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		byBrand, err := s.AddRule(ctx, pricing.Rule{Brand: "Prusament", Type: "PLA", MicrosPerGram: 30_000}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		priced := line("0", "PLA", 100, 20_000)
+		priced.RuleID = byType.ID
+		// A line with no type, which no rule priced, and one a person named.
+		bare := ledger.PricedLine{Line: usage.Line{Tool: "1", MM: 500, Grams: 1.5, Source: usage.SourceOdometer}}
+		said := line("2", "PLA", 10, 20_000)
+		said.Brand = "Polymaker"
+
+		settle(t, s, ledger.Settlement{Start: start("a", "p1", 0), Subject: "user:ana", ChargeTo: charge.TargetUser,
+			Lines: []ledger.PricedLine{priced, bare, said}})
+
+		if err = s.OpenJob(ctx, start("open", "p1", 3*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		job, err := s.Job(ctx, "a")
+		if err != nil || len(job.Lines) != 3 {
+			t.Fatalf("the print reads %+v, %v", job.Lines, err)
+		}
+
+		spool := ledger.Named{
+			Filament: ledger.Filament{Brand: "Prusament", Name: "Galaxy Black", Color: "#101014"},
+			Material: "PLA", SpoolID: "7", Source: "filament-hub",
+		}
+
+		name := func(jobID string, lineID int64, want bool) {
+			t.Helper()
+
+			if named, nameErr := s.NameLine(ctx, jobID, lineID, spool, "USD"); nameErr != nil || named != want {
+				t.Fatalf("NameLine(%s, %d) = %v, %v, want %v", jobID, lineID, named, nameErr, want)
+			}
+		}
+
+		name("a", job.Lines[0].ID, true)
+		name("a", job.Lines[1].ID, true)
+		// What a person said stands, and so does what was just named.
+		name("a", job.Lines[2].ID, false)
+		name("a", job.Lines[0].ID, false)
+		// A line of another print, a line that is not there, a print on the bed.
+		name("b", job.Lines[0].ID, false)
+		name("a", 9999, false)
+		name("open", job.Lines[0].ID, false)
+
+		job, err = s.Job(ctx, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Named, with its weight as it was, and priced by the maker's price.
+		if l := job.Lines[0]; l.Brand != "Prusament" || l.Name != "Galaxy Black" || l.Color != "#101014" || l.SpoolID != "7" ||
+			l.SpoolSource != "filament-hub" || l.Grams != 100 || l.Source != usage.SourceOdometer ||
+			l.RuleID != byBrand.ID || l.CostMicros != 3_000_000 || l.Currency != "USD" {
+			t.Errorf("the priced line reads %+v", l)
+		}
+
+		// The line with no type takes the spool's, and with it a price.
+		if l := job.Lines[1]; l.Material != "PLA" || l.SpoolID != "7" || !l.Priced || l.RuleID != byBrand.ID {
+			t.Errorf("the bare line reads %+v", l)
+		}
+
+		if l := job.Lines[2]; l.Brand != "Polymaker" || l.SpoolID != "" {
+			t.Errorf("the line a person named reads %+v", l)
+		}
+
+		changes, err := s.Adjustments(ctx, "a")
+		if err != nil || len(changes) != 4 {
+			t.Fatalf("the changes read %+v, %v", changes, err)
+		}
+
+		for _, c := range changes {
+			if c.By != "filament-hub" {
+				t.Errorf("a change is recorded under %q", c.By)
+			}
+		}
+	})
+}

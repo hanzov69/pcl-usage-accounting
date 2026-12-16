@@ -416,7 +416,7 @@ export interface components {
             color?: string;
             /** @description The spool the line was taken from, by the spool extension's id. */
             spool_id?: string;
-            /** @description The extension that said which spool, such as spool-sync or materials. */
+            /** @description The extension that said which spool, such as spool-sync, materials or filament-hub. */
             spool_source?: string;
             /** @description The tool's id in the printer's tool tree. */
             tool: string;

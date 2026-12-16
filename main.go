@@ -79,7 +79,9 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/energy"
 	"github.com/hanzov69/pcl-usage-accounting/internal/follow"
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
+	"github.com/hanzov69/pcl-usage-accounting/internal/hub"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
+	"github.com/hanzov69/pcl-usage-accounting/internal/queue"
 	"github.com/hanzov69/pcl-usage-accounting/internal/routes"
 	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
 )
@@ -280,7 +282,35 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					}
 				})
 
-				// The power extension, asked the same way and as optional.
+				// The other extensions this module works with, each asked the
+				// same way and each as optional. A reason one gives for not
+				// answering is said once.
+				quiet := func(who, without string) func(ctx context.Context, what, why string) {
+					return func(ctx context.Context, what, why string) {
+						if _, already := said.LoadOrStore(who+": "+why, true); !already {
+							log.InfoContext(ctx, "the "+who+" did not answer, so "+without, "route", what, "why", why)
+						}
+					}
+				}
+
+				// Prusa's Materials names the filament on each tool and counts
+				// nothing, so it is asked after the spool extension and only
+				// about the tools that one did not speak for.
+				materialsOf := spools.NewMaterials(routesapi.NewClient(conn),
+					quiet("materials extension", "prints are entered without the filament it has on the tool"))
+
+				// Filament hub knows a print's spool a while after the print
+				// ended, so it is asked then, and only names the lines nobody
+				// named.
+				hubOf := hub.New(routesapi.NewClient(conn),
+					quiet("filament hub", "prints are entered without the spool it books them on"))
+
+				// Prusa's Print queue says who queued a print that the audit
+				// trail names no person for.
+				queueOf := queue.New(routesapi.NewClient(conn),
+					quiet("queue extension", "a print it started is attributed without it"))
+
+				// The power extension says what a print drew at the plug.
 				powerOf := energy.New(routesapi.NewClient(conn), func(ctx context.Context, what, why string) {
 					if _, already := said.LoadOrStore("power: "+why, true); !already {
 						log.InfoContext(ctx, "the power extension did not answer, so prints are entered without their electricity",
@@ -300,11 +330,11 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 						if emitErr := bus.Emit(ctx, recordedEndpoint, r.JobID, r); emitErr != nil {
 							log.DebugContext(ctx, "the print was not announced", "job", r.JobID, "error", emitErr)
 						}
-					}, log).WithPower(powerOf)
+					}, log).WithPower(powerOf).WithQueue(queueOf).AlsoSpools(materialsOf).AlsoLate(hubOf)
 
 				opened.swap(db,
 					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log).
-						WithFilaments(spoolsOf).WithFleet(deviceapi.NewClient(conn)),
+						WithFilaments(spoolsOf, materialsOf).WithFleet(deviceapi.NewClient(conn)),
 					follower.Run)
 
 				fmt.Fprintf(os.Stderr, "%s keeps its ledger in %s at schema version %d\n",

@@ -94,13 +94,34 @@ permissions:
 # and this module copies both onto the print. Its figures usually arrive in
 # the event it publishes, and it is asked only for a print whose event did
 # not come. Without it a print has no electricity.
+#
+# Prusa's Materials, when it is installed. It knows which filament is on each
+# tool and counts nothing per print, so this module takes the filament's
+# name from it and keeps its own weight. Spool-Sync is asked first.
+#
+# Filament hub, when it is installed. It books each print onto its spool in
+# Spoolman and knows the spool some seconds after the print ends. This module
+# enters the print at once and names its lines from the hub's bookings then.
+#
+# Prusa's Print queue, when it is installed. A print the queue starts by
+# itself is the queue's in the audit trail. The queue keeps who put the file
+# on it, and this module reads that for a print no person is named for.
+#
+# None of them is needed. Each is found when it is installed and the call to
+# it approved, and where it is not, this module does what it did before.
 suggest:
   com.github.aux.hanzov69.pcl-access-groups: "Puts people in groups, so usage and cost can be reported per group"
   com.github.aux.spool-sync.connect-plugin: "Says which spool a print used, so its cost follows the spool's filament"
+  com.github.aux.prusa3d.materials: "Says which filament is on each tool, so a print carries its brand, product and color"
+  com.github.aux.alfo.filament-hub: "Says which Spoolman spool a print was booked on, so the print carries that spool's filament"
+  com.github.aux.prusa3d.simple-queue: "Says who queued a file, so a print the queue starts is attributed to that person"
   com.github.aux.pixelplanet.connect-power-control: "Meters each printer's plug, so a print's electricity and its cost are on the print"
 calls:
   - com.github.aux.hanzov69.pcl-access-groups
   - com.github.aux.spool-sync.connect-plugin
+  - com.github.aux.prusa3d.materials
+  - com.github.aux.alfo.filament-hub
+  - com.github.aux.prusa3d.simple-queue
   - com.github.aux.pixelplanet.connect-power-control
 
 # Ask whether the person calling may operate this kind of module, which is

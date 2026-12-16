@@ -175,6 +175,9 @@ type Follower struct {
 	power Power
 	// queue is the extension that queues prints, nil for none.
 	queue Queue
+	// late are the extensions that say which spool a print used only a
+	// while after it ended.
+	late []Late
 	// pause waits between the two questions put to the spool extension.
 	pause func(context.Context)
 	// later does work after a wait, off the event stream: what another
@@ -998,6 +1001,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	}
 
 	f.notify(ctx, recorded)
+	f.nameLater(ctx, spools.Print{JobID: data.JobID, DeviceID: deviceID}, lateWaits...)
 	f.askPower(ctx, ledger.Unmetered{JobID: data.JobID, DeviceID: deviceID, Ended: data.Ended}, powerWait, powerAgain)
 
 	return nil

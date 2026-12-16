@@ -48,8 +48,11 @@ Usage Accounting finds it by itself. There is nothing to configure here.
 | --- | --- |
 | [Spool-Sync](https://github.com/Spool-Sync/connect-plugin) | Usage per spool, the filament's brand, product line and color on every print, and prices linked to your inventory. See above. |
 | [Access & Groups](https://github.com/hanzov69/pcl-access-groups) | Reports by group, such as a class, a team or a department: each print counts under the group its person was in when it ended. It also lists people who sign in through an identity provider, and gives ordinary users the access they need to open the page and see their own costs. |
+| [Materials](https://github.com/prusa3d/prusa-connect) (Prusa's own) | The filament assigned to each tool on every print: brand, product, color and spool, and prices linked to your stock. The weight is what this extension measures. Where Spool-Sync is installed it is asked first. |
+| [Filament hub](https://github.com/alfo/filament-hub) | The Spoolman spool each print was booked on: maker, filament and color on the print's line, a few seconds after it ends. The weight is what this extension measures. |
+| [Print queue](https://github.com/prusa3d/prusa-connect) (Prusa's own) | A print the queue starts by itself goes to whoever put the file on the queue, and not to the queue. Nothing to set up. |
 | [Connect Power Control](https://github.com/pixelplanet/connect-power-control) | The electricity each print used and what it cost, beside the filament. It needs a plug with a meter on the printer. See [Electricity](#electricity). |
-| A queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
+| Another queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
 | [PCL-U1-Driver](https://github.com/hanzov69/PCL-U1-Driver) 0.1.9 or later | Per-head measurement on a Snapmaker U1. |
 
 Each of these is optional and is found when installed. None needs a setting here.
@@ -112,11 +115,15 @@ The best source a print has is used, and the line records which:
    slicer's figures.
 4. **Slicer estimate**: the file's own figures, scaled by progress for a print that did not finish.
 
+Where Spool-Sync is not installed, the weight comes from the last three, and the filament's name
+from Prusa's Materials, which says what is assigned to the tool, or from Filament hub, which
+says a few seconds after the print which Spoolman spool it booked the print on.
+
 ## How a price is found
 
 A print's line takes the most specific price that fits it:
 
-1. the price for that exact filament, by its Spool-Sync id;
+1. the price for that exact filament, by its id in Spool-Sync or Materials;
 2. a price that names its brand, product line or color;
 3. the price for its material type alone.
 
@@ -189,7 +196,7 @@ What a print cost is not an operator's to change afterwards:
    filament you want priced apart. Prints recorded before a price existed can be priced
    afterwards from the banner on the page.
 4. Optionally set a default owner on printers people start prints at by hand.
-5. If Spool-Sync, Access & Groups or Connect Power Control is installed, restart the Prusa Connect server once after
+5. If any of the extensions under [What it works with](#what-it-works-with) is installed, restart the Prusa Connect server once after
    installing this extension. See the first of the [known limits](#known-limits).
 
 Settings (`resources.sink.usage-accounting.config`):
@@ -226,7 +233,15 @@ prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.3 -config 
 - Changing where spools are kept never rewrites the ledger. A print keeps the figures, the names
   and the price it was entered with.
 - A print started by another extension, such as a queue, is attributed to that extension unless
-  it tells this one who the print is for (see below). It can be reassigned by hand afterwards.
+  it tells this one who the print is for (see below). Prusa's own Print queue is asked instead,
+  and needs to tell nothing. A print can be reassigned by hand afterwards.
+- The Print queue keeps its ended prints by count, ten for each printer unless changed. This
+  extension reads who queued a print as the print ends, so that is only a limit for a print
+  that ended while this extension was not running.
+- Materials keeps no history of a tool: a spool changed during a print names the print by the
+  spool it ended on. Filament hub says which tool a spool was on only for a printer with trays,
+  so on a print with several tools a line is named only where its length makes clear which
+  spool it was.
 - A printer that measures nothing, such as one that reports neither odometers nor a print total,
   has its prints entered from the slicer's estimate. That works only for a file the server sent
   to the printer. A file already on the printer, or put there some other way, is entered with
@@ -298,7 +313,9 @@ names a server. After a change to `openapi.json`, run `make client` and commit w
 | `internal/usage`, `internal/pricing`, `internal/charge` | the arithmetic, with no I/O |
 | `internal/ledger` | the database, one set of statements for SQLite and Postgres |
 | `internal/follow` | reads the event stream and writes the ledger |
-| `internal/spools` | asks the Spool-Sync extension what a print used and which filaments it holds |
+| `internal/spools` | asks Spool-Sync what a print used, Materials which filament is on a tool, and either which filaments it holds |
+| `internal/hub` | asks Filament hub which Spoolman spool a print was booked on, a while after it ends |
+| `internal/queue` | asks Prusa's Print queue who queued a print it started |
 | `internal/groups` | asks the Access & Groups extension which group a person is in |
 | `internal/energy` | reads a print's electricity from Connect Power Control, by its event or by asking |
 | `internal/partner` | how another extension is asked, and how its absence is read |

@@ -1111,7 +1111,7 @@
           },
           "spool_source": {
             "type": "string",
-            "description": "The extension that said which spool, such as spool-sync or materials."
+            "description": "The extension that said which spool, such as spool-sync, materials or filament-hub."
           },
           "tool": {
             "type": "string",

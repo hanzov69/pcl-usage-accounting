@@ -1041,6 +1041,123 @@ func (s *Store) SetLineMaterial(ctx context.Context, jobID string, lineID int64,
 	return nil
 }
 
+// Named is the filament another extension says a line consumed, with the
+// spool it was taken from and which extension said so.
+type Named struct {
+	Filament
+
+	// Material is the material type, used only for a line that has none.
+	Material string
+	SpoolID  string
+	// Source is the extension that said so, as a line names it.
+	Source string
+}
+
+// NameLine records the filament another extension says one line of a
+// settled print consumed, and prices the line again by the rule that now
+// matches it, in the currency named. It answers false and changes nothing
+// for a line that already names a filament or a spool: what a person said,
+// or an extension asked earlier, stands. The weight is never changed.
+//
+// It is for an extension that only knows which spool a print used a while
+// after the print ended. The line was priced by its material type in the
+// meantime, so its cost follows the filament here as it would have at the
+// print's end, and both changes are recorded under the extension's name.
+func (s *Store) NameLine(ctx context.Context, jobID string, lineID int64, n Named, currency string) (bool, error) {
+	book, err := s.Book(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("name the filament of print %s: %w", jobID, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		materialType string
+		old          Named
+		grams        float64
+		oldPrice     sql.NullInt64
+		oldCost      sql.NullInt64
+		oldCurrency  sql.NullString
+	)
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT l.material_type, l.material_uuid, l.brand, l.name, l.color, l.spool_id, l.spool_source,
+			l.grams, l.micros_per_gram, l.cost_micros, l.currency
+		FROM usage_lines l JOIN jobs j ON j.job_id = l.job_id
+		WHERE l.id = $1 AND l.job_id = $2 AND j.ended_at IS NOT NULL`,
+		lineID, jobID).Scan(&materialType, &old.MaterialUUID, &old.Brand, &old.Name, &old.Color,
+		&old.SpoolID, &old.Source, &grams, &oldPrice, &oldCost, &oldCurrency)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("name the filament of print %s: %w", jobID, err)
+	}
+
+	if old.MaterialUUID != "" || old.Brand != "" || old.Name != "" || old.SpoolID != "" || old.Source != "" {
+		return false, nil
+	}
+
+	if materialType == "" {
+		materialType = n.Material
+	}
+
+	var rule, price, cost any
+
+	was, now := "no price", "no price"
+	if oldPrice.Valid {
+		was = money(oldCost.Int64) + " " + oldCurrency.String
+	}
+
+	// A rule for the line's type matches the named filament as it matched
+	// the unnamed one, so a line that had a price has one after.
+	if found, ok := pricing.Resolve(book, pricing.Material{
+		MaterialUUID: n.MaterialUUID, Type: materialType, Brand: n.Brand, Name: n.Name, Color: n.Color,
+	}); ok {
+		rule, price, cost = found.ID, found.MicrosPerGram, pricing.Cost(grams, found.MicrosPerGram)
+		now = money(pricing.Cost(grams, found.MicrosPerGram)) + " " + currency
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE usage_lines SET material_type = $2, material_uuid = $3, brand = $4, name = $5, color = $6,
+			spool_id = $7, spool_source = $8, rule_id = $9, micros_per_gram = $10, cost_micros = $11, currency = $12
+		WHERE id = $1`,
+		lineID, materialType, n.MaterialUUID, n.Brand, n.Name, n.Color, n.SpoolID, n.Source, rule, price, cost, currency)
+	if err != nil {
+		return false, fmt.Errorf("name the filament of print %s: %w", jobID, err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO adjustments (job_id, changed_at, actor, field, old_value, new_value, note)
+		VALUES ($1, $2, $3, 'material', $4, $5, '')`,
+		jobID, at(s.now()), n.Source, product(old.Filament), product(n.Filament))
+	if err != nil {
+		return false, fmt.Errorf("record the change to print %s: %w", jobID, err)
+	}
+
+	if was != now {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO adjustments (job_id, changed_at, actor, field, old_value, new_value, note)
+			VALUES ($1, $2, $3, 'cost', $4, $5, '')`,
+			jobID, at(s.now()), n.Source, was, now)
+		if err != nil {
+			return false, fmt.Errorf("record the change to print %s: %w", jobID, err)
+		}
+	}
+
+	if err = tx.Commit(); err != nil {
+		return false, fmt.Errorf("name the filament of print %s: %w", jobID, err)
+	}
+
+	return true, nil
+}
+
 // UnpricedTypes answers the material types of the lines no rule has priced
 // on the printers seen names, in upper case, so an administrator can be told which type prices to write.
 func (s *Store) UnpricedTypes(ctx context.Context, seen *Seen) ([]string, error) {
