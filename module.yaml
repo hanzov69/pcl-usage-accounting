@@ -60,9 +60,9 @@ options:
     default: "charge_user"
     summary: Who pays for a print that failed or was cancelled. charge_user charges the person, overhead charges the farm, review charges the person and holds the print for an administrator.
   - key: count_electricity
-    type: string
-    default: "matching"
-    summary: When the electricity a print used counts towards its cost. It is measured and priced by Connect Power Control, where that extension is installed. matching counts it where that extension's currency is the one written above, always counts it whatever currency it names, never shows the energy and counts no cost.
+    type: bool
+    default: "true"
+    summary: Whether the electricity a print used counts towards its cost. It is measured and priced by Connect Power Control, where that extension is installed. Off still shows the energy and counts no cost.
 
 # What the module does with nobody behind it. It follows every printer and
 # the event stream to meter what each print consumes, and reads the audit

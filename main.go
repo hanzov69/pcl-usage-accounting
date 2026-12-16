@@ -56,6 +56,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -136,14 +137,30 @@ type Settings struct {
 	Currency string `json:"currency"`
 	// FailedPrintPolicy is what happens to a print that did not finish.
 	FailedPrintPolicy string `json:"failed_print_policy"`
-	// CountElectricity is when the cost of a print's electricity, as the
-	// power extension measured it, counts towards what the print cost.
-	CountElectricity string `json:"count_electricity"`
+	// CountElectricity is whether the cost of a print's electricity, as the
+	// power extension measured it, counts towards what the print cost. Left
+	// out, it counts.
+	CountElectricity *onOff `json:"count_electricity"`
 }
 
 var errPolicy = errors.New("failed_print_policy must be charge_user, overhead or review")
 
-var errElectricity = errors.New("count_electricity must be matching, always or never")
+var errElectricity = errors.New("count_electricity must be true or false")
+
+// onOff is a switch as the host sends it: a JSON boolean, or the word an
+// operator wrote in the config file.
+type onOff bool
+
+func (o *onOff) UnmarshalJSON(raw []byte) error {
+	on, err := strconv.ParseBool(strings.ToLower(strings.TrimSpace(strings.Trim(string(raw), `"`))))
+	if err != nil {
+		return fmt.Errorf("%w, and it is %s", errElectricity, raw)
+	}
+
+	*o = onOff(on)
+
+	return nil
+}
 
 // errNoDatabase refuses a start without a database grant: the module has
 // nowhere to keep the ledger.
@@ -159,7 +176,7 @@ func settings() follow.Settings {
 		return *current
 	}
 
-	return follow.Settings{Currency: defaultCurrency, Policy: charge.Policy(defaultPolicy), Electricity: ledger.EnergyMatching}
+	return follow.Settings{Currency: defaultCurrency, Policy: charge.Policy(defaultPolicy), Electricity: ledger.EnergyAlways}
 }
 
 //go:embed openapi.json
@@ -359,13 +376,9 @@ func read(sent Settings) (follow.Settings, error) {
 		out.Policy = charge.Policy(defaultPolicy)
 	}
 
-	out.Electricity = ledger.EnergyMode(strings.ToLower(strings.TrimSpace(sent.CountElectricity)))
-	if out.Electricity == "" {
-		out.Electricity = ledger.EnergyMatching
-	}
-
-	if !out.Electricity.Valid() {
-		return follow.Settings{}, fmt.Errorf("%w, and it is %q", errElectricity, sent.CountElectricity)
+	out.Electricity = ledger.EnergyAlways
+	if sent.CountElectricity != nil && !bool(*sent.CountElectricity) {
+		out.Electricity = ledger.EnergyNever
 	}
 
 	if !out.Policy.Valid() {

@@ -67,10 +67,10 @@ and its electricity, and the reports per person, group and printer add them up.
 - **The price of electricity stays in Connect Power Control**, with its night price and its
   history. Nothing is set twice.
 - **The two extensions must mean the same money.** Connect Power Control writes a currency label
-  of its own, `EUR` until you change it. With `count_electricity` at `matching`, the default, a
-  print's electricity counts only where that label is the `currency` set here, and the page says
-  so when it is not. Set `always` if the two are the same money under different labels, or
-  `never` to see the energy and count no cost.
+  of its own, `EUR` until you change it. A print's electricity is added to its cost as that
+  extension figured it, whatever the label, and the page tells an administrator when the label
+  is not the `currency` set here. Set the same currency in both. Switch `count_electricity`
+  off to see the energy and count no cost.
 - **Not measured is not zero.** A printer with no plug, or a plug with no meter, has no
   electricity on its prints. They are left out of the energy figures and cost what their
   filament cost.
@@ -205,7 +205,7 @@ Settings (`resources.sink.usage-accounting.config`):
 | --- | --- | --- |
 | `currency` | `USD` | the currency code of every price and cost |
 | `failed_print_policy` | `charge_user` | who pays for a print that did not finish: `charge_user`, `overhead`, or `review` (charge the person and hold for an administrator) |
-| `count_electricity` | `matching` | when a print's electricity, measured by Connect Power Control, counts towards its cost: `matching` (where that extension's currency is `currency`), `always`, or `never` |
+| `count_electricity` | on | whether a print's electricity, measured by Connect Power Control, counts towards its cost. Off still shows the energy |
 
 ## Trying it
 

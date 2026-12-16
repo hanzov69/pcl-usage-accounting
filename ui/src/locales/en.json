@@ -36,7 +36,7 @@
   "usage-accounting.energy.withCost": "{energy}, {cost}",
   "usage-accounting.energy.included": "incl. {cost} electricity ({energy})",
   "usage-accounting.energy.notCounted": "{energy} of electricity, not in the cost",
-  "usage-accounting.energy.otherCurrency": "Some electricity was measured and priced in {currency}, which is not the currency of your prices ({ours}), so its cost is left out. Set the same currency in both extensions, or set count_electricity to always.",
+  "usage-accounting.energy.otherCurrency": "Connect Power Control prices electricity in {currency} and your prices are in {ours}. Its cost is added as if the two were the same money. Set the same currency in both extensions.",
 
   "usage-accounting.col.prints": "Prints",
   "usage-accounting.col.failed": "Not finished",

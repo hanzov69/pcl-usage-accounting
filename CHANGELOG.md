@@ -64,10 +64,9 @@ extension whose call is not approved is treated as not installed.
 - The page shows an Electricity figure beside Filament, an Electricity column in the summary,
   and under each print's cost what its electricity added. The Cost figures are now the total.
   A server where nothing is metered shows none of this.
-- The setting `count_electricity`: `matching` (the default) counts a print's electricity where
-  Connect Power Control prices in the currency of `currency`, `always` counts it whatever
-  currency it names, `never` shows the energy and counts no cost. The page says so when
-  electricity is left out because the two currencies differ.
+- The setting `count_electricity`, a switch that is on unless you turn it off: on adds a
+  print's electricity to its cost, off shows the energy and counts no cost. The page tells an
+  administrator when Connect Power Control prices in a currency other than `currency`.
 - A print the plug did not measure has no electricity, which is not the same as none used: it
   is left out, never entered as zero.
 

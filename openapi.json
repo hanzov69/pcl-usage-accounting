@@ -1865,7 +1865,7 @@
           },
           "counted": {
             "type": "boolean",
-            "description": "Whether cost_micros is part of what the print cost. The setting count_electricity decides: where the currencies match, always or never."
+            "description": "Whether cost_micros is part of what the print cost. The setting count_electricity decides."
           },
           "source": {
             "type": "string",

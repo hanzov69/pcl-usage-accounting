@@ -933,9 +933,9 @@ func TestAPriceCarriesANoteThatTellsOneFilamentFromAnother(t *testing.T) {
 	})
 }
 
-// TestAPrintsElectricityIsShownAndCountedWhereItsCurrencyIsOurs: print a was
-// measured and priced in the ledger's currency, print b in another.
-func TestAPrintsElectricityIsShownAndCountedWhereItsCurrencyIsOurs(t *testing.T) {
+// TestAPrintsElectricityIsShownAndCounted: print a was measured and priced in
+// the ledger's currency, print b under another label, and both count.
+func TestAPrintsElectricityIsShownAndCounted(t *testing.T) {
 	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
 		h, store := served(t, db, nil)
 		ctx := context.Background()
@@ -977,8 +977,8 @@ func TestAPrintsElectricityIsShownAndCountedWhereItsCurrencyIsOurs(t *testing.T)
 					t.Errorf("print a reads %+v, energy %+v", j, j.Energy)
 				}
 			case "b":
-				// Measured and shown, and its cost is in other money.
-				if j.Energy == nil || j.Energy.Counted || j.Energy.Currency != "USD" || j.TotalMicros != j.CostMicros {
+				// Counted too, and the label says it was priced elsewhere.
+				if j.Energy == nil || !j.Energy.Counted || j.Energy.Currency != "USD" || j.TotalMicros != j.CostMicros+12_000 {
 					t.Errorf("print b reads %+v, energy %+v", j, j.Energy)
 				}
 			default:
@@ -1024,7 +1024,7 @@ func TestAPrintsElectricityIsShownAndCountedWhereItsCurrencyIsOurs(t *testing.T)
 					t.Errorf("the left printer reads %+v", r)
 				}
 			case "p2":
-				if r.Metered != 1 || r.EnergyWh != 80 || r.EnergyCostMicros != 0 || r.TotalMicros != r.CostMicros {
+				if r.Metered != 1 || r.EnergyWh != 80 || r.EnergyCostMicros != 12_000 || r.TotalMicros != r.CostMicros+12_000 {
 					t.Errorf("the right printer reads %+v", r)
 				}
 			}
@@ -1051,7 +1051,7 @@ func TestAPrintsElectricityIsShownAndCountedWhereItsCurrencyIsOurs(t *testing.T)
 					t.Errorf("print a's second row reads %v", row[wh:])
 				}
 			case row[job] == "b":
-				if row[wh] != "80.000" || row[cost] != "" {
+				if row[wh] != "80.000" || row[cost] != "0.0120" || row[cost+1] != "USD" {
 					t.Errorf("print b's row reads %v", row[wh:])
 				}
 			}

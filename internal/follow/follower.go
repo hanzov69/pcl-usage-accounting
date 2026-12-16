@@ -135,7 +135,7 @@ type Settings struct {
 	// Policy is what happens to a print that did not finish.
 	Policy charge.Policy
 	// Electricity is when the cost of a print's electricity counts towards
-	// what the print cost. Empty counts where the currencies match.
+	// what the print cost. Empty counts it.
 	Electricity ledger.EnergyMode
 }
 
@@ -143,7 +143,7 @@ type Settings struct {
 func (s Settings) EnergyRule() ledger.EnergyRule {
 	mode := s.Electricity
 	if mode == "" {
-		mode = ledger.EnergyMatching
+		mode = ledger.EnergyAlways
 	}
 
 	return ledger.EnergyRule{Mode: mode, Currency: s.Currency}

@@ -142,13 +142,13 @@
   const metered = $derived(totals.metered > 0);
   /**
    * The currency some listed print's electricity is priced in when that is
-   * not ours and its cost is therefore left out, else empty.
+   * not ours and its cost is counted all the same, else empty.
    */
   const otherCurrency = $derived(
     (jobs ?? []).find(
       (job) =>
         job.energy?.cost_micros !== undefined &&
-        !job.energy.counted &&
+        job.energy.counted &&
         (job.energy.currency ?? '') !== '' &&
         (job.energy.currency ?? '').toUpperCase() !== currency.toUpperCase(),
     )?.energy?.currency ?? '',

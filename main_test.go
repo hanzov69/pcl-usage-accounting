@@ -14,6 +14,7 @@ import (
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
 
 	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
+	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/routes"
 )
 
@@ -104,6 +105,32 @@ func TestSettingsAreCheckedAndFilled(t *testing.T) {
 
 	if _, err = read(Settings{FailedPrintPolicy: "sometimes"}); err == nil {
 		t.Fatal("an unknown policy was taken")
+	}
+}
+
+// TestElectricityCountsUnlessSwitchedOff: the switch arrives as a boolean or
+// as the word an operator wrote, and left out it is on.
+func TestElectricityCountsUnlessSwitchedOff(t *testing.T) {
+	for sent, counts := range map[string]bool{
+		`{}`:                            true,
+		`{"count_electricity":true}`:    true,
+		`{"count_electricity":"true"}`:  true,
+		`{"count_electricity":false}`:   false,
+		`{"count_electricity":"false"}`: false,
+	} {
+		var s Settings
+		if err := json.Unmarshal([]byte(sent), &s); err != nil {
+			t.Fatalf("%s: %v", sent, err)
+		}
+
+		got, err := read(s)
+		if err != nil || got.EnergyRule().Counts(ledger.Energy{Priced: true, CostMicros: 1, Currency: "EUR"}) != counts {
+			t.Errorf("%s reads as %+v, %v", sent, got, err)
+		}
+	}
+
+	if err := json.Unmarshal([]byte(`{"count_electricity":"matching"}`), &Settings{}); err == nil {
+		t.Error("a word that is neither on nor off was taken")
 	}
 }
 

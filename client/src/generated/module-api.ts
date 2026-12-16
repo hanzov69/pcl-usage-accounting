@@ -721,7 +721,7 @@ export interface components {
             cost_micros?: number;
             /** @description The currency the measuring extension names, a label of its own settings. */
             currency?: string;
-            /** @description Whether cost_micros is part of what the print cost. The setting count_electricity decides: where the currencies match, always or never. */
+            /** @description Whether cost_micros is part of what the print cost. The setting count_electricity decides. */
             counted: boolean;
             /** @description The extension that measured it, such as power-control. */
             source: string;
