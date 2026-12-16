@@ -226,6 +226,12 @@ func (c *Client) readSpools(ctx context.Context) (map[string]string, bool) {
 // Filaments answers the filaments the extension has stock of, the ones a
 // price can be written for, and false when the extension could not be asked.
 func (c *Client) Filaments(ctx context.Context) ([]Filament, bool) {
+	return filaments(ctx, c.asks)
+}
+
+// filaments reads the filaments an extension has stock of from its
+// GET /materials, which Prusa's Materials serves and Spool-Sync mirrors.
+func filaments(ctx context.Context, asks *partner.Client) ([]Filament, bool) {
 	var out []Filament
 
 	for page, offset := 0, 0; page < maxPages; page++ {
@@ -237,7 +243,7 @@ func (c *Client) Filaments(ctx context.Context) ([]Filament, bool) {
 		query := url.Values{
 			"in_stock": {"true"}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(pageLimit)},
 		}
-		if !c.get(ctx, "/materials", query.Encode(), &body) {
+		if !asks.Get(ctx, "/materials", query.Encode(), &body) {
 			return nil, false
 		}
 

@@ -416,7 +416,7 @@ export interface components {
             color?: string;
             /** @description The spool the line was taken from, by the spool extension's id. */
             spool_id?: string;
-            /** @description The extension that said which spool, such as spool-sync. */
+            /** @description The extension that said which spool, such as spool-sync or materials. */
             spool_source?: string;
             /** @description The tool's id in the printer's tool tree. */
             tool: string;
@@ -594,7 +594,7 @@ export interface components {
         Filaments: {
             /** @description Whether the spool extension could be asked. false means prices are written by name. */
             available: boolean;
-            /** @description The extension the filaments are kept in, such as spool-sync. Empty when none. */
+            /** @description The extension the filaments are kept in, such as spool-sync or materials. Empty when none. */
             source: string;
             /** @description The filaments it has stock of. */
             filaments: components["schemas"]["HeldFilament"][];
@@ -620,7 +620,7 @@ export interface components {
             color?: string;
             /** @description The material type, such as PLA. */
             type?: string;
-            /** @description Where a filament named by id is kept, such as spool-sync. */
+            /** @description Where a filament named by id is kept, such as spool-sync or materials. */
             filament_source?: string;
             /** @description The price of one gram, in millionths of the currency unit. */
             micros_per_gram: number;
@@ -659,7 +659,7 @@ export interface components {
             color?: string;
             /** @description The material type, such as PLA. */
             type?: string;
-            /** @description Where a filament named by id is kept, such as spool-sync. */
+            /** @description Where a filament named by id is kept, such as spool-sync or materials. */
             filament_source?: string;
             /** @description The price of one kilogram, in millionths of the currency unit: 0 for a free filament, or from 1000 to 1000000000000. A price is kept per gram in whole millionths, so one between 1 and 999 would be kept as nothing and is refused. */
             micros_per_kg: number;
