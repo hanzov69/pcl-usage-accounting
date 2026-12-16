@@ -131,7 +131,12 @@ func (c *Client) Named(ctx context.Context, print spools.Print) (uses []spools.U
 		return nil, len(body.Bookings) > 0 && !waiting && c.holds(body.Bookings, print.JobID), true
 	}
 
-	spoolOf, _ := c.spools(ctx)
+	// Without the list of spools a line would be named by a number alone
+	// and never be asked about again, so the print is asked for later.
+	spoolOf, read := c.spools(ctx)
+	if !read {
+		return nil, false, true
+	}
 
 	for _, b := range of {
 		// The extension passes no id of the filament a spool is of, so the

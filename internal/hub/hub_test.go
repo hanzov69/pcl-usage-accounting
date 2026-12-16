@@ -146,15 +146,15 @@ func TestAHubThatCannotSay(t *testing.T) {
 		t.Errorf("an absent hub answered %v, final %v, asked %v", uses, final, asked)
 	}
 
-	// Spoolman is down, so the spools cannot be listed: the spool's id is
-	// kept, and its names are not.
+	// Spoolman is down, so the spools cannot be listed: nothing is said
+	// of the print yet, and it is asked about again.
 	half := &extension{
 		answers: map[string]string{"/bookings": `{"bookings":[{"job_id":"j","state":"sent","spool_id":7}]}`},
 		status:  map[string]int{"/spools": http.StatusBadGateway},
 	}
 
 	uses, final, asked := hub.New(half, nil).Named(ctx, spools.Print{JobID: "j"})
-	if !asked || !final || len(uses) != 1 || uses[0].SpoolID != "7" || uses[0].Brand != "" {
+	if !asked || final || len(uses) != 0 {
 		t.Errorf("with Spoolman down the print reads %+v, final %v, asked %v", uses, final, asked)
 	}
 

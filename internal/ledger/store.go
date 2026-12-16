@@ -262,6 +262,25 @@ func (s *Store) SetOpenOwnerByCommand(ctx context.Context, commandID, subject st
 	return nil
 }
 
+// NamedAtStart answers the person an extension named for a print while it
+// ran, where the one that named them is by, and nobody otherwise.
+func (s *Store) NamedAtStart(ctx context.Context, jobID, by string) (string, error) {
+	var subject string
+
+	err := s.db.QueryRowContext(ctx, `
+		SELECT subject FROM jobs WHERE job_id = $1 AND attribution = $2 AND named_by = $3`,
+		jobID, string(charge.SourceExtension), by).Scan(&subject)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("read who was named for print %s: %w", jobID, err)
+	}
+
+	return subject, nil
+}
+
 // OpenJobOn answers the print on a printer's bed, and false when the ledger
 // holds none. The newest one is answered when a settle frame was missed and
 // two are open.
@@ -492,7 +511,8 @@ func (s *Store) AddRule(ctx context.Context, r pricing.Rule, by string, filament
 	var kept sql.NullString
 
 	// The same id kept in another extension is another filament, with a
-	// price of its own.
+	// price of its own. A rule that says no extension prices the id
+	// wherever it is kept, so it replaces every rule for the id.
 	source := ""
 	if len(filamentSource) > 0 {
 		source = filamentSource[0]
@@ -518,7 +538,8 @@ func (s *Store) AddRule(ctx context.Context, r pricing.Rule, by string, filament
 	if r.MaterialUUID != "" {
 		_, err = tx.ExecContext(ctx, `
 			UPDATE price_rules SET retired_at = $2
-			WHERE retired_at IS NULL AND LOWER(material_uuid) = LOWER($1) AND LOWER(filament_source) = LOWER($3)`,
+			WHERE retired_at IS NULL AND LOWER(material_uuid) = LOWER($1)
+				AND ($3 = '' OR LOWER(filament_source) = LOWER($3))`,
 			r.MaterialUUID, at(now), source)
 	} else {
 		_, err = tx.ExecContext(ctx, `
@@ -789,9 +810,17 @@ func (s *Store) Adjust(ctx context.Context, jobID, by string, c Change) (int, er
 			edit{"", "attribution", attribution, string(as)},
 			edit{"", "group_name", "", c.GroupName})
 
+		// Who named the person follows the person: the extension that
+		// claimed the print, and nobody once a person says whose it is.
+		namedBy := ""
+		if as == charge.SourceExtension {
+			namedBy = by
+		}
+
 		// The id is a number and the edits above are text, so it is written
 		// on its own.
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET group_id = $2 WHERE job_id = $1`, jobID, c.GroupID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET group_id = $2, named_by = $3 WHERE job_id = $1`,
+			jobID, c.GroupID, namedBy); err != nil {
 			return 0, fmt.Errorf("adjust print %s: %w", jobID, err)
 		}
 	}

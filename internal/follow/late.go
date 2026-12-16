@@ -80,7 +80,7 @@ func (f *Follower) nameNow(ctx context.Context, print spools.Print) bool {
 
 		done = done && final
 
-		for id, u := range match(open, uses) {
+		for id, u := range match(open, unused(job.Lines, uses)) {
 			named, nameErr := f.store.NameLine(ctx, print.JobID, id, ledger.Named{
 				Filament: ledger.Filament{MaterialUUID: u.MaterialUUID, Brand: u.Brand, Name: u.Name, Color: u.ColorRGBA},
 				Material: u.Material, SpoolID: u.SpoolID, Source: u.Source,
@@ -94,7 +94,7 @@ func (f *Follower) nameNow(ctx context.Context, print spools.Print) bool {
 			if named {
 				for i := range job.Lines {
 					if job.Lines[i].ID == id {
-						job.Lines[i].SpoolSource = u.Source
+						job.Lines[i].SpoolSource, job.Lines[i].SpoolID = u.Source, u.SpoolID
 					}
 				}
 			}
@@ -102,6 +102,27 @@ func (f *Follower) nameNow(ctx context.Context, print spools.Print) bool {
 	}
 
 	return done
+}
+
+// unused answers the uses whose spool is on no line of the print yet. A
+// spool that named one line is asked about again while another is waited
+// for, and must not be given to the line that is left.
+func unused(lines []ledger.PricedLine, uses []spools.Use) []spools.Use {
+	out := make([]spools.Use, 0, len(uses))
+
+	for _, u := range uses {
+		taken := false
+
+		for _, l := range lines {
+			taken = taken || (u.SpoolID != "" && l.SpoolID == u.SpoolID && l.SpoolSource == u.Source)
+		}
+
+		if !taken {
+			out = append(out, u)
+		}
+	}
+
+	return out
 }
 
 // unnamed answers the lines that name no filament and no spool: the ones

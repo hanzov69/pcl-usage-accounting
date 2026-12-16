@@ -727,6 +727,13 @@
               >
             {/each}
           </ToggleGroup>
+          {#if by === 'material'}
+            <!-- Electricity belongs to a print and not to one of its
+                 filaments, so this view and its Cost leave it out. -->
+            <p class="text-sm text-muted-foreground">
+              {t('usage-accounting.material.note')}
+            </p>
+          {/if}
           {#if by === 'group' && admin}
             <div
               class="flex flex-wrap items-center gap-2 text-sm text-muted-foreground"

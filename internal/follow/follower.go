@@ -185,6 +185,9 @@ type Follower struct {
 	// has not been done yet.
 	later   func(ctx context.Context, wait time.Duration, work func(context.Context))
 	waiting atomic.Int64
+	// running is the context Run was given, which ends when the follower
+	// is stopped. Nil before Run.
+	running atomic.Pointer[context.Context]
 	// wait waits before the stream is subscribed to again.
 	wait   func(context.Context, time.Duration)
 	notify func(context.Context, Recorded)
@@ -318,6 +321,8 @@ func (f *Follower) Run(ctx context.Context) {
 		// without that extension never sends one.
 		energy.EventType,
 	}}
+
+	f.running.Store(&ctx)
 
 	f.lookBackForPower(ctx)
 
@@ -709,7 +714,7 @@ func (f *Follower) owner(ctx context.Context, deviceID string, data event.JobSta
 		return nil
 	}
 
-	if queued := f.queuedBy(ctx, deviceID, data.JobID, data.CommandID); queued != "" {
+	if queued, _ := f.queuedBy(ctx, deviceID, data.JobID, data.CommandID); queued != "" {
 		return f.store.SetOpenOwnerNamed(ctx, data.JobID, queued, queue.Source)
 	}
 
@@ -719,7 +724,7 @@ func (f *Follower) owner(ctx context.Context, deviceID string, data event.JobSta
 	// it runs. A print that has ended by then is left to its end.
 	if f.queue != nil {
 		f.After(ctx, queueAgain, func(ctx context.Context) {
-			queued := f.queuedBy(ctx, deviceID, data.JobID, data.CommandID)
+			queued, _ := f.queuedBy(ctx, deviceID, data.JobID, data.CommandID)
 			if queued == "" {
 				return
 			}
@@ -951,7 +956,21 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	case claimed != "":
 		namedBy = audit
 	default:
-		if claimed = f.queuedBy(ctx, deviceID, data.JobID, commandID); claimed != "" {
+		var asked bool
+
+		claimed, asked = f.queuedBy(ctx, deviceID, data.JobID, commandID)
+
+		// The queue said who at the start and cannot be asked now, while
+		// it restarts for one: what it said then stands.
+		if !asked && f.queue != nil {
+			var keepErr error
+
+			if claimed, keepErr = f.store.NamedAtStart(ctx, data.JobID, queue.Source); keepErr != nil {
+				return keepErr
+			}
+		}
+
+		if claimed != "" {
 			namedBy = queue.Source
 		}
 	}
@@ -1138,17 +1157,17 @@ func (f *Follower) WithQueue(queue Queue) *Follower {
 // queuedBy asks the queue who a print was queued by, and answers nobody
 // where there is no queue, it could not be asked, or it did not start the
 // print.
-func (f *Follower) queuedBy(ctx context.Context, deviceID, jobID, commandID string) string {
+func (f *Follower) queuedBy(ctx context.Context, deviceID, jobID, commandID string) (subject string, asked bool) {
 	if f.queue == nil {
-		return ""
+		return "", false
 	}
 
-	subject, found, _ := f.queue.QueuedBy(ctx, deviceID, jobID, commandID)
+	subject, found, asked := f.queue.QueuedBy(ctx, deviceID, jobID, commandID)
 	if !found {
-		return ""
+		return "", asked
 	}
 
-	return subject
+	return subject, asked
 }
 
 // SetLater replaces how work is done after a wait, for a test that does it
@@ -1157,10 +1176,23 @@ func (f *Follower) SetLater(later func(ctx context.Context, wait time.Duration, 
 	f.later = later
 }
 
+// laterWithin is the longest one piece of work for later may take, so
+// another extension that never answers does not hold its place for ever.
+const laterWithin = 2 * time.Minute
+
 // After does work once wait has passed, off the event stream, and drops it
-// when too much is waiting already. The work is given a context of its own
-// that ends with ctx, so the stream is never held up by another extension.
+// when too much is waiting already. The work ends when the follower is
+// stopped, so none of it writes to a ledger that was closed, and is given
+// laterWithin to finish.
 func (f *Follower) After(ctx context.Context, wait time.Duration, work func(context.Context)) {
+	// The context of one event ends with that event. The follower's own
+	// ends when it is stopped, which is when the work has to end.
+	if running := f.running.Load(); running != nil {
+		ctx = *running
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+
 	if f.waiting.Add(1) > maxLater {
 		f.waiting.Add(-1)
 		f.log.WarnContext(ctx, "too much work is waiting on other extensions, so one piece was dropped")
@@ -1168,8 +1200,11 @@ func (f *Follower) After(ctx context.Context, wait time.Duration, work func(cont
 		return
 	}
 
-	f.later(context.WithoutCancel(ctx), wait, func(ctx context.Context) {
+	f.later(ctx, wait, func(ctx context.Context) {
 		defer f.waiting.Add(-1)
+
+		ctx, cancel := context.WithTimeout(ctx, laterWithin)
+		defer cancel()
 
 		work(ctx)
 	})
@@ -1192,6 +1227,11 @@ func (f *Follower) linesOf(ctx context.Context, print spools.Print, measured []u
 	lines := make([]ledger.PricedLine, 0, len(measured))
 
 	for _, asked := range f.spools {
+		// The tools this extension spoke for. An earlier extension's word
+		// on a tool stands, and one extension may say a tool took from two
+		// spools, when one ran out during the print: each is a line.
+		mine := map[string]bool{}
+
 		for _, u := range f.usesOf(ctx, asked, print) {
 			// An extension that cannot say which tool speaks for the one
 			// tool of a print that used one.
@@ -1200,16 +1240,22 @@ func (f *Follower) linesOf(ctx context.Context, print spools.Print, measured []u
 			}
 
 			own, weighed := byTool[u.Tool]
-			if counted[u.Tool] || (u.Grams <= 0 && !weighed) {
+
+			// One that counts nothing names a tool once: this module has
+			// one weight for the tool, and cannot split it between spools.
+			if counted[u.Tool] || (u.Grams <= 0 && (!weighed || mine[u.Tool])) {
 				continue
 			}
 
-			counted[u.Tool] = true
+			// This module's own reading of the tool goes on its first line.
+			if mine[u.Tool] {
+				own.MM = 0
+			}
+
+			mine[u.Tool] = true
 
 			line := usage.Line{
 				Tool: u.Tool, Material: u.Material, MaterialUUID: u.MaterialUUID,
-				// The millimetres are this module's own reading of the same
-				// tool, where it has one.
 				MM: own.MM, Grams: u.Grams, Source: u.Measure,
 			}
 
@@ -1224,6 +1270,10 @@ func (f *Follower) linesOf(ctx context.Context, print spools.Print, measured []u
 			lines = append(lines, ledger.PricedLine{
 				Line: line, Brand: u.Brand, Name: u.Name, Color: u.ColorRGBA, SpoolID: u.SpoolID, SpoolSource: u.Source,
 			})
+		}
+
+		for tool := range mine {
+			counted[tool] = true
 		}
 	}
 

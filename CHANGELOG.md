@@ -64,6 +64,13 @@ extension whose call is not approved is treated as not installed.
   spools are offered on the Prices view one by one, and a price linked to one is for that
   spool, by Spoolman's id of it. A price written by maker, product and color covers every
   spool of a filament.
+- A tool that took from two spools during a print, as Spool-Sync counts one that ran out, is
+  entered with a line for each.
+- `named_by` follows the person: an extension that claims a print after it ended is named, and
+  a print a person gives to someone else names no extension. `GET /export` writes it only for
+  a print an extension attributed.
+- A price for a filament id that names no `filament_source` replaces every price in force for
+  that id.
 - **Electricity, with Connect Power Control.** Where that extension meters a printer's plug, a
   print carries the electricity it used and what that cost. `GET /jobs` and `GET /jobs/{id}`
   answer it as `energy` (`wh`, `metered_s`, `cost_micros`, `currency`, `counted`, `source`) and

@@ -1702,6 +1702,12 @@ func writeJob(out *csv.Writer, j ledger.Job, rule ledger.EnergyRule) {
 		safe(string(j.Attribution)), safe(string(j.ChargeTo)), safe(string(j.Review)),
 	}
 
+	// Which extension named the person, only where one did.
+	namedBy := ""
+	if j.Attribution == charge.SourceExtension {
+		namedBy = safe(j.NamedBy)
+	}
+
 	power := []string{"", "", ""}
 
 	if e := j.Energy; e != nil {
@@ -1713,7 +1719,7 @@ func writeJob(out *csv.Writer, j ledger.Job, rule ledger.EnergyRule) {
 	}
 
 	if len(j.Lines) == 0 {
-		_ = out.Write(append(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", "", ""), append(power, safe(j.NamedBy), "")...))
+		_ = out.Write(append(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", "", ""), append(power, namedBy, "")...))
 
 		return
 	}
@@ -1733,7 +1739,7 @@ func writeJob(out *csv.Writer, j ledger.Job, rule ledger.EnergyRule) {
 			safe(l.Tool), safe(l.Material), safe(string(l.Source)),
 			strconv.FormatFloat(l.MM, 'f', 1, 64), strconv.FormatFloat(l.Grams, 'f', 2, 64),
 			price, cost, safe(l.Currency), safe(l.Brand), safe(l.Name), safe(j.GroupName), safe(l.Color), safe(l.SpoolID), safe(l.Note),
-			power[0], power[1], power[2], safe(j.NamedBy), safe(l.FilamentSource)))
+			power[0], power[1], power[2], namedBy, safe(l.FilamentSource)))
 	}
 }
 

@@ -57,6 +57,7 @@
   "usage-accounting.who.nobody": "Unassigned",
   "usage-accounting.who.overhead": "Farm overhead",
   "usage-accounting.who.noGroup": "No group",
+  "usage-accounting.material.note": "By material, Cost is the filament alone. Electricity belongs to a whole print and is counted in the other views.",
   "usage-accounting.groups.note": "A print counts under the group its person was in when it ended. Groups come from the Access & Groups extension.",
   "usage-accounting.groups.refresh": "Apply current groups to prints without one",
   "usage-accounting.material.unknown": "Unknown material",
