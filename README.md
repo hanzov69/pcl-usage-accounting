@@ -48,6 +48,7 @@ Usage Accounting finds it by itself. There is nothing to configure here.
 | --- | --- |
 | [Spool-Sync](https://github.com/Spool-Sync/connect-plugin) | Usage per spool, the filament's brand, product line and color on every print, and prices linked to your inventory. See above. |
 | [Access & Groups](https://github.com/hanzov69/pcl-access-groups) | Reports by group, such as a class, a team or a department: each print counts under the group its person was in when it ended. It also lists people who sign in through an identity provider, and gives ordinary users the access they need to open the page and see their own costs. |
+| [Materials](https://github.com/prusa3d/prusa-connect) (Prusa's own) | The filament assigned to each tool on every print: brand, product, color and spool, and prices linked to your stock. The weight is what this extension measures. Where Spool-Sync is installed it is asked first. |
 | A queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
 | [PCL-U1-Driver](https://github.com/hanzov69/PCL-U1-Driver) 0.1.9 or later | Per-head measurement on a Snapmaker U1. |
 
@@ -91,11 +92,14 @@ The best source a print has is used, and the line records which:
    slicer's figures.
 4. **Slicer estimate**: the file's own figures, scaled by progress for a print that did not finish.
 
+Where Prusa's Materials is installed and Spool-Sync is not, the weight comes from the last three
+and the filament's name from what Materials has assigned to the tool.
+
 ## How a price is found
 
 A print's line takes the most specific price that fits it:
 
-1. the price for that exact filament, by its Spool-Sync id;
+1. the price for that exact filament, by its id in Spool-Sync or Materials;
 2. a price that names its brand, product line or color;
 3. the price for its material type alone.
 
@@ -168,7 +172,7 @@ What a print cost is not an operator's to change afterwards:
    filament you want priced apart. Prints recorded before a price existed can be priced
    afterwards from the banner on the page.
 4. Optionally set a default owner on printers people start prints at by hand.
-5. If Spool-Sync or Access & Groups is installed, restart the Prusa Connect server once after
+5. If Spool-Sync, Materials or Access & Groups is installed, restart the Prusa Connect server once after
    installing this extension. See the first of the [known limits](#known-limits).
 
 Settings (`resources.sink.usage-accounting.config`):
@@ -276,7 +280,8 @@ names a server. After a change to `openapi.json`, run `make client` and commit w
 | `internal/usage`, `internal/pricing`, `internal/charge` | the arithmetic, with no I/O |
 | `internal/ledger` | the database, one set of statements for SQLite and Postgres |
 | `internal/follow` | reads the event stream and writes the ledger |
-| `internal/spools` | asks the Spool-Sync extension what a print used and which filaments it holds |
+| `internal/spools` | asks Spool-Sync what a print used, Materials which filament is on a tool, and either which filaments it holds |
+| `internal/partner` | how another extension is asked, and how its absence is read |
 | `internal/groups` | asks the Access & Groups extension which group a person is in |
 | `internal/routes` | the HTTP routes and every error code |
 | `migrations/` | the schema, per engine |

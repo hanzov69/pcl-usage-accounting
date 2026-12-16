@@ -436,6 +436,19 @@
     })),
   ]);
 
+  /** The extensions that keep spools, by how a rule and a line name them. */
+  const HELD: Readonly<Record<string, string>> = {
+    'spool-sync': 'usage-accounting.held.spool-sync',
+    materials: 'usage-accounting.held.materials',
+  };
+
+  /** The name of the extension a filament is kept in, as a person reads it. */
+  const heldName = (source: string): string => {
+    const key = HELD[source];
+
+    return key === undefined ? source : t(key);
+  };
+
   const sourceOf = (job: Job): string =>
     t(`usage-accounting.source.${job.lines[0]?.source ?? 'none'}`);
 
@@ -1058,7 +1071,7 @@
                       {ruleLabel(rule)}
                       {#if rule.filament_source}
                         <Badge variant="secondary"
-                          >{t('usage-accounting.prices.linked')}</Badge
+                          >{heldName(rule.filament_source)}</Badge
                         >
                       {/if}
                       {#if editing?.id === rule.id}

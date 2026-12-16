@@ -274,6 +274,17 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					}
 				})
 
+				// Prusa's Materials, asked the same way. It names the filament
+				// on each tool and counts nothing, so it is asked after the
+				// spool extension and only about the tools that one did not
+				// speak for.
+				materialsOf := spools.NewMaterials(routesapi.NewClient(conn), func(ctx context.Context, what, why string) {
+					if _, already := said.LoadOrStore("materials: "+why, true); !already {
+						log.InfoContext(ctx, "the materials extension did not answer, so prints are entered without the filament it has on the tool",
+							"route", what, "why", why)
+					}
+				})
+
 				follower := follow.NewWithSpools(deviceapi.NewClient(conn),
 					func(ctx context.Context, p busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
 						return busapi.Subscribe(ctx, conn, p, onWindow)
@@ -287,10 +298,11 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 							log.DebugContext(ctx, "the print was not announced", "job", r.JobID, "error", emitErr)
 						}
 					}, log)
+				follower.AlsoSpools(materialsOf)
 
 				opened.swap(db,
 					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log).
-						WithFilaments(spoolsOf).WithFleet(deviceapi.NewClient(conn)),
+						WithFilaments(spoolsOf, materialsOf).WithFleet(deviceapi.NewClient(conn)),
 					follower.Run)
 
 				fmt.Fprintf(os.Stderr, "%s keeps its ledger in %s at schema version %d\n",

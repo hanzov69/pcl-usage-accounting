@@ -84,12 +84,18 @@ permissions:
 # is on which tool and what a print took off it, and this module copies that
 # onto the print and prices it by the spool's filament. Without it a print is
 # entered from what this module measures itself.
+#
+# Prusa's Materials, when it is installed. It knows which filament is on each
+# tool and counts nothing per print, so this module takes the filament's
+# name from it and keeps its own weight. Spool-Sync is asked first.
 suggest:
   com.github.aux.hanzov69.pcl-access-groups: "Puts people in groups, so usage and cost can be reported per group"
   com.github.aux.spool-sync.connect-plugin: "Says which spool a print used, so its cost follows the spool's filament"
+  com.github.aux.prusa3d.materials: "Says which filament is on each tool, so a print carries its brand, product and color"
 calls:
   - com.github.aux.hanzov69.pcl-access-groups
   - com.github.aux.spool-sync.connect-plugin
+  - com.github.aux.prusa3d.materials
 
 # Ask whether the person calling may operate this kind of module, which is
 # how an administrator of the ledger is told from a person who sees only

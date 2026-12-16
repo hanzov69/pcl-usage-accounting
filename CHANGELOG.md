@@ -7,6 +7,24 @@ Write the entry in the same change as the code. One bullet per behaviour a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
+## Unreleased
+
+Works with more of the marketplace. Every extension named here is optional: with none of them
+installed nothing changes. Upgrading asks for one new approval for each, the call to it.
+
+### Added
+
+- **The filament on the tool, with Prusa's Materials.** Where Materials is installed and a tool
+  has a material or a spool assigned, a print's line carries that filament: its brand, product,
+  color, id and spool, with `spool_source` `materials`. The weight is still what this extension
+  measured, and `source` says so. A line is then priced by a price written for that filament.
+- `GET /filaments` lists what Materials has in stock, with `source` `materials`, so the Prices
+  view offers them to pick from, and a price written for one is linked to it by id. On a server
+  with Spool-Sync, Spool-Sync is the one listed.
+- A price linked to a filament now says on the Prices view which extension keeps it.
+- Materials keeps no history of a tool. A spool changed during a print names the print by the
+  spool it ended on.
+
 ## 0.1.3 - 2026-12-15
 
 The first release on the marketplace's stable channel. Nothing an operator sees changes from
