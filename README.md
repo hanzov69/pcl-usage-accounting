@@ -48,6 +48,7 @@ Usage Accounting finds it by itself. There is nothing to configure here.
 | --- | --- |
 | [Spool-Sync](https://github.com/Spool-Sync/connect-plugin) | Usage per spool, the filament's brand, product line and color on every print, and prices linked to your inventory. See above. |
 | [Access & Groups](https://github.com/hanzov69/pcl-access-groups) | Reports by group, such as a class, a team or a department: each print counts under the group its person was in when it ended. It also lists people who sign in through an identity provider, and gives ordinary users the access they need to open the page and see their own costs. |
+| [Filament hub](https://github.com/alfo/filament-hub) | The Spoolman spool each print was booked on: maker, filament and color on the print's line, a few seconds after it ends. The weight is what this extension measures. |
 | A queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
 | [PCL-U1-Driver](https://github.com/hanzov69/PCL-U1-Driver) 0.1.9 or later | Per-head measurement on a Snapmaker U1. |
 
@@ -168,7 +169,7 @@ What a print cost is not an operator's to change afterwards:
    filament you want priced apart. Prints recorded before a price existed can be priced
    afterwards from the banner on the page.
 4. Optionally set a default owner on printers people start prints at by hand.
-5. If Spool-Sync or Access & Groups is installed, restart the Prusa Connect server once after
+5. If Spool-Sync, Filament hub or Access & Groups is installed, restart the Prusa Connect server once after
    installing this extension. See the first of the [known limits](#known-limits).
 
 Settings (`resources.sink.usage-accounting.config`):
@@ -278,6 +279,8 @@ names a server. After a change to `openapi.json`, run `make client` and commit w
 | `internal/follow` | reads the event stream and writes the ledger |
 | `internal/spools` | asks the Spool-Sync extension what a print used and which filaments it holds |
 | `internal/groups` | asks the Access & Groups extension which group a person is in |
+| `internal/hub` | asks Filament hub which Spoolman spool a print was booked on, a while after it ends |
+| `internal/partner` | how another extension is asked, and how its absence is read |
 | `internal/routes` | the HTTP routes and every error code |
 | `migrations/` | the schema, per engine |
 | `ui/` | the page; `client/` the typed client generated from `openapi.json` |

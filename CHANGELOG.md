@@ -7,6 +7,30 @@ Write the entry in the same change as the code. One bullet per behaviour a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
+## Unreleased
+
+Works with more of the marketplace. Every extension named here is optional: with none of them
+installed nothing changes. Upgrading asks for one new approval for each, the call to it.
+
+### Added
+
+- **The Spoolman spool, with Filament hub.** Where Filament hub books a print onto a spool in
+  Spoolman, the print's line carries that spool: its maker, its filament's name, its color and
+  Spoolman's id of it, with `spool_source` `filament-hub`. The weight is still what this
+  extension measured. Filament hub knows the spool some seconds after a print ends, so a print
+  is entered at once and its lines are named 15 seconds later, and asked for twice more over
+  five minutes where the booking was not done yet.
+- A line named this way is priced again, by a price written for that maker or filament where
+  there is one. Both the filament and what it did to the cost are in the print's changes, under
+  `filament-hub`.
+- Only a line nobody named is named this way. What Spool-Sync, Materials or a person said of a
+  line stands.
+- Filament hub says which tool a spool was on only for a printer with trays. For any other, a
+  booking is matched to a print's line by the length it counted, and where that is not clear
+  the line is left as it was: none is guessed at.
+- Filament hub passes no id of the filament and no price, so its spools are not offered on the
+  Prices view. Write a price by maker, product and color.
+
 ## 0.1.3 - 2026-12-15
 
 The first release on the marketplace's stable channel. Nothing an operator sees changes from

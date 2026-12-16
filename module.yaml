@@ -84,12 +84,18 @@ permissions:
 # is on which tool and what a print took off it, and this module copies that
 # onto the print and prices it by the spool's filament. Without it a print is
 # entered from what this module measures itself.
+#
+# Filament hub, when it is installed. It books each print onto its spool in
+# Spoolman and knows the spool some seconds after the print ends. This module
+# enters the print at once and names its lines from the hub's bookings then.
 suggest:
   com.github.aux.hanzov69.pcl-access-groups: "Puts people in groups, so usage and cost can be reported per group"
   com.github.aux.spool-sync.connect-plugin: "Says which spool a print used, so its cost follows the spool's filament"
+  com.github.aux.alfo.filament-hub: "Says which Spoolman spool a print was booked on, so the print carries that spool's filament"
 calls:
   - com.github.aux.hanzov69.pcl-access-groups
   - com.github.aux.spool-sync.connect-plugin
+  - com.github.aux.alfo.filament-hub
 
 # Ask whether the person calling may operate this kind of module, which is
 # how an administrator of the ledger is told from a person who sees only

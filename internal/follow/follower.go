@@ -126,6 +126,9 @@ type Follower struct {
 	// spools are the extensions that keep spools, the most trusted first.
 	// What one says of a tool is not asked of the next.
 	spools []Spools
+	// late are the extensions that say which spool a print used only a
+	// while after it ended.
+	late []Late
 	// pause waits between the two questions put to the spool extension.
 	pause func(context.Context)
 	// later does work after a wait, off the event stream: what another
@@ -890,6 +893,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	}
 
 	f.notify(ctx, recorded)
+	f.nameLater(ctx, spools.Print{JobID: data.JobID, DeviceID: deviceID}, lateWaits...)
 
 	return nil
 }

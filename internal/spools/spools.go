@@ -68,6 +68,9 @@ type Use struct {
 	// it, and Measure how a line it counted says where its weight is from.
 	Source  string       `json:"-"`
 	Measure usage.Source `json:"-"`
+	// LengthMM is the length the extension counted, for one that counts a
+	// length and cannot say which tool: it tells the lines of a print apart.
+	LengthMM float64 `json:"-"`
 }
 
 // Filament is one filament the extension holds.

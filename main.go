@@ -78,6 +78,7 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
 	"github.com/hanzov69/pcl-usage-accounting/internal/follow"
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
+	"github.com/hanzov69/pcl-usage-accounting/internal/hub"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/routes"
 	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
@@ -274,6 +275,16 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					}
 				})
 
+				// Filament hub, asked the same way. It knows a print's spool
+				// a while after the print ended, so it is asked then, and
+				// only names the lines nobody named.
+				hubOf := hub.New(routesapi.NewClient(conn), func(ctx context.Context, what, why string) {
+					if _, already := said.LoadOrStore("hub: "+why, true); !already {
+						log.InfoContext(ctx, "the filament hub did not answer, so prints are entered without the spool it books them on",
+							"route", what, "why", why)
+					}
+				})
+
 				follower := follow.NewWithSpools(deviceapi.NewClient(conn),
 					func(ctx context.Context, p busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
 						return busapi.Subscribe(ctx, conn, p, onWindow)
@@ -287,6 +298,7 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 							log.DebugContext(ctx, "the print was not announced", "job", r.JobID, "error", emitErr)
 						}
 					}, log)
+				follower.AlsoLate(hubOf)
 
 				opened.swap(db,
 					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log).
