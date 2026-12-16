@@ -70,7 +70,9 @@ extension whose call is not approved is treated as not installed.
   add `total_cost_micros`, the filament and the electricity that counts. `GET /summary` adds
   `metered_prints`, `energy_wh`, `energy_cost_micros` and `total_cost_micros` to each row, and
   has no electricity in a summary by material. `GET /export` ends each row with `energy_wh`,
-  `energy_cost` and `energy_currency`, filled on the first row of a print. `cost_micros` is
+  `energy_cost` and `energy_currency`, filled on the first row of a print, and after them
+  `named_by` (the extension that named the person, such as `print-queue`) and
+  `filament_source` (the extension that keeps the line's filament). `cost_micros` is
   still the filament alone, everywhere.
 - The page shows an Electricity figure beside Filament, an Electricity column in the summary,
   and under each print's cost what its electricity added. The Cost figures are now the total.

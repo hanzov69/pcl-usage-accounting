@@ -1654,7 +1654,7 @@ func (rt *Routes) export(w http.ResponseWriter, r *http.Request) {
 		_ = out.Write([]string{
 			"job_id", "ended", "printer", "file", "outcome", "person", "attribution", "charge_to", "review",
 			"tool", "material", "source", "mm", "grams", "price_per_kg", "cost", "currency", "brand", "product", "group", "color", "spool", "note",
-			"energy_wh", "energy_cost", "energy_currency",
+			"energy_wh", "energy_cost", "energy_currency", "named_by", "filament_source",
 		})
 	}
 
@@ -1686,7 +1686,9 @@ func (rt *Routes) export(w http.ResponseWriter, r *http.Request) {
 // a number.
 //
 // A print's electricity is written on its first row only, so a column adds
-// up to what the prints used. Its cost is written where it counts.
+// up to what the prints used. Its cost is written where it counts. The last
+// two columns say which extension named the person, and which keeps the
+// filament the line's price is linked to.
 func writeJob(out *csv.Writer, j ledger.Job, rule ledger.EnergyRule) {
 	ended := ""
 	if j.Ended != nil {
@@ -1711,7 +1713,7 @@ func writeJob(out *csv.Writer, j ledger.Job, rule ledger.EnergyRule) {
 	}
 
 	if len(j.Lines) == 0 {
-		_ = out.Write(append(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", "", ""), power...))
+		_ = out.Write(append(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", "", ""), append(power, safe(j.NamedBy), "")...))
 
 		return
 	}
@@ -1731,7 +1733,7 @@ func writeJob(out *csv.Writer, j ledger.Job, rule ledger.EnergyRule) {
 			safe(l.Tool), safe(l.Material), safe(string(l.Source)),
 			strconv.FormatFloat(l.MM, 'f', 1, 64), strconv.FormatFloat(l.Grams, 'f', 2, 64),
 			price, cost, safe(l.Currency), safe(l.Brand), safe(l.Name), safe(j.GroupName), safe(l.Color), safe(l.SpoolID), safe(l.Note),
-			power[0], power[1], power[2]))
+			power[0], power[1], power[2], safe(j.NamedBy), safe(l.FilamentSource)))
 	}
 }
 

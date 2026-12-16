@@ -1070,7 +1070,7 @@ func TestAPriceCarriesANoteThatTellsOneFilamentFromAnother(t *testing.T) {
 			found = found || (column >= 0 && row[column] == "Jet Black")
 		}
 
-		if tail := rows[0][column+1:]; column < 0 || !found || !slices.Equal(tail, []string{"energy_wh", "energy_cost", "energy_currency"}) {
+		if tail := rows[0][column+1:]; column < 0 || !found || !slices.Equal(tail, []string{"energy_wh", "energy_cost", "energy_currency", "named_by", "filament_source"}) {
 			t.Errorf("the export's note is in column %d, found %v, and after it come %v", column, found, rows[0][column+1:])
 		}
 
