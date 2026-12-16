@@ -10,7 +10,7 @@ name: usage-accounting
 # which is what a module with a process needs. The browser half is declared
 # beside it, as `service.assets`.
 kind: sink
-version: 0.1.2
+version: 0.1.3
 license: OCL v1.1 + Micro v1 + NoSaaS v1 + SWAtt v1
 title: Usage Accounting
 summary: Keeps a ledger of the filament each print used, who printed it and what it cost, with reports per person, group, printer and material. Works alone, and best beside Spool-Sync and Access & Groups.

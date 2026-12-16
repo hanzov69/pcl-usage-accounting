@@ -7,8 +7,11 @@ reports usage and cost per person, group, printer and material.
 It is made for a shared farm: a school, a makerspace, a lab or an office where several people
 print on the same machines and somebody wants to know where the filament went.
 
-Status: pre-release, built and tested against Prusa Connect `0.1.0-beta.3`. Not yet on the
-marketplace. See [Trying it](#trying-it).
+Status: on the Prusa Connect marketplace. Install it from the Extensions page of your server.
+Built and tested against Prusa Connect `0.1.0-beta.3`. To build it yourself, see
+[Trying it](#trying-it).
+
+![Usage Accounting: find out who keeps printing Benchys with the good filament](docs/cover.png)
 
 ![Usage and cost by group over a period](docs/summary.jpg)
 
@@ -177,11 +180,11 @@ Settings (`resources.sink.usage-accounting.config`):
 
 ## Trying it
 
-Until it is on the marketplace, build it and install the build:
+To run a build of your own instead of the marketplace's release:
 
 ```bash
 make release   # release/: module.yaml, ui/, one binary per platform
-prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.2 -config <your config.yaml> -from release -approve
+prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.3 -config <your config.yaml> -from release -approve
 ```
 
 `make install` does the same into a throwaway server under `bin/try` and prints how to start it.

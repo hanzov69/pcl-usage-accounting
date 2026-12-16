@@ -7,6 +7,12 @@ Write the entry in the same change as the code. One bullet per behaviour a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
+## 0.1.3 - 2026-12-15
+
+The first release on the marketplace's stable channel. Nothing an operator sees changes from
+0.1.2: the extension now appears on the Extensions page of a server, and installs and
+updates from there.
+
 ## 0.1.2 - 2026-12-05
 
 ### Security
