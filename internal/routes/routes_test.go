@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -906,20 +907,22 @@ func TestAPriceCarriesANoteThatTellsOneFilamentFromAnother(t *testing.T) {
 			t.Errorf("the rule that replaced it reads %+v", replaced)
 		}
 
-		// The export carries it in its last column.
+		// The export carries it in the column named for it, before the
+		// electricity of a print.
 		rows, err := csv.NewReader(call(t, h, http.MethodGet, "/export", "", nil).Body).ReadAll()
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		found := false
+		column := slices.Index(rows[0], "note")
 
 		for _, row := range rows[1:] {
-			found = found || row[len(row)-1] == "Jet Black"
+			found = found || (column >= 0 && row[column] == "Jet Black")
 		}
 
-		if last := rows[0][len(rows[0])-1]; last != "note" || !found {
-			t.Errorf("the export's last column is %q, and the note is in it: %v", last, found)
+		if tail := rows[0][column+1:]; column < 0 || !found || !slices.Equal(tail, []string{"energy_wh", "energy_cost", "energy_currency"}) {
+			t.Errorf("the export's note is in column %d, found %v, and after it come %v", column, found, rows[0][column+1:])
 		}
 
 		refused(t, call(t, h, http.MethodPatch, "/prices/9999", `{"note":"x"}`, nil), http.StatusNotFound, "RULE_NOT_FOUND")
@@ -927,5 +930,137 @@ func TestAPriceCarriesANoteThatTellsOneFilamentFromAnother(t *testing.T) {
 			`{"note":"`+strings.Repeat("n", 101)+`"}`, nil), http.StatusBadRequest, "INVALID_REQUEST")
 		refused(t, call(t, h, http.MethodPost, "/prices", `{"type":"PLA","micros_per_kg":30000000,"note":"a\nb"}`, nil),
 			http.StatusBadRequest, "INVALID_REQUEST")
+	})
+}
+
+// TestAPrintsElectricityIsShownAndCountedWhereItsCurrencyIsOurs: print a was
+// measured and priced in the ledger's currency, print b in another.
+func TestAPrintsElectricityIsShownAndCountedWhereItsCurrencyIsOurs(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, store := served(t, db, nil)
+		ctx := context.Background()
+
+		for _, e := range []ledger.Energy{
+			{JobID: "a", Wh: 412.5, MeteredS: 3590, Priced: true, CostMicros: 61_900, Currency: "eur", Source: "power-control"},
+			{JobID: "b", Wh: 80, MeteredS: 900, Priced: true, CostMicros: 12_000, Currency: "USD", Source: "power-control"},
+		} {
+			if kept, err := store.PutEnergy(ctx, e); err != nil || !kept {
+				t.Fatalf("PutEnergy(%s) = %v, %v", e.JobID, kept, err)
+			}
+		}
+
+		type energy struct {
+			Wh         float64 `json:"wh"`
+			MeteredS   int64   `json:"metered_s"`
+			CostMicros *int64  `json:"cost_micros"`
+			Currency   string  `json:"currency"`
+			Counted    bool    `json:"counted"`
+			Source     string  `json:"source"`
+		}
+
+		var listing struct {
+			Jobs []struct {
+				JobID       string  `json:"job_id"`
+				CostMicros  int64   `json:"cost_micros"`
+				TotalMicros int64   `json:"total_cost_micros"`
+				Energy      *energy `json:"energy"`
+			} `json:"jobs"`
+		}
+
+		call(t, h, http.MethodGet, "/jobs", "", &listing)
+
+		for _, j := range listing.Jobs {
+			switch j.JobID {
+			case "a":
+				if j.Energy == nil || j.Energy.Wh != 412.5 || !j.Energy.Counted || j.Energy.CostMicros == nil ||
+					j.Energy.Source != "power-control" || j.CostMicros != 2_500_000 || j.TotalMicros != 2_561_900 {
+					t.Errorf("print a reads %+v, energy %+v", j, j.Energy)
+				}
+			case "b":
+				// Measured and shown, and its cost is in other money.
+				if j.Energy == nil || j.Energy.Counted || j.Energy.Currency != "USD" || j.TotalMicros != j.CostMicros {
+					t.Errorf("print b reads %+v, energy %+v", j, j.Energy)
+				}
+			default:
+				if j.Energy != nil || j.TotalMicros != j.CostMicros {
+					t.Errorf("print %s reads %+v", j.JobID, j)
+				}
+			}
+		}
+
+		if len(listing.Jobs) < 2 {
+			t.Fatalf("%d prints were listed", len(listing.Jobs))
+		}
+
+		var one struct {
+			Job struct {
+				Energy *energy `json:"energy"`
+			} `json:"job"`
+		}
+
+		call(t, h, http.MethodGet, "/jobs/a", "", &one)
+
+		if one.Job.Energy == nil || !one.Job.Energy.Counted {
+			t.Errorf("print a alone reads %+v", one.Job.Energy)
+		}
+
+		var summary struct {
+			Rows []struct {
+				Key              string  `json:"key"`
+				CostMicros       int64   `json:"cost_micros"`
+				Metered          int     `json:"metered_prints"`
+				EnergyWh         float64 `json:"energy_wh"`
+				EnergyCostMicros int64   `json:"energy_cost_micros"`
+				TotalMicros      int64   `json:"total_cost_micros"`
+			} `json:"rows"`
+		}
+
+		call(t, h, http.MethodGet, "/summary?by=printer", "", &summary)
+
+		for _, r := range summary.Rows {
+			switch r.Key {
+			case "p1":
+				if r.Metered != 1 || r.EnergyWh != 412.5 || r.EnergyCostMicros != 61_900 || r.TotalMicros != r.CostMicros+61_900 {
+					t.Errorf("the left printer reads %+v", r)
+				}
+			case "p2":
+				if r.Metered != 1 || r.EnergyWh != 80 || r.EnergyCostMicros != 0 || r.TotalMicros != r.CostMicros {
+					t.Errorf("the right printer reads %+v", r)
+				}
+			}
+		}
+
+		rows, err := csv.NewReader(call(t, h, http.MethodGet, "/export", "", nil).Body).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wh, cost := slices.Index(rows[0], "energy_wh"), slices.Index(rows[0], "energy_cost")
+		job := slices.Index(rows[0], "job_id")
+		first := map[string]bool{}
+
+		for _, row := range rows[1:] {
+			switch {
+			case row[job] == "a" && !first["a"]:
+				// On the first row of a print, and nowhere else.
+				if row[wh] != "412.500" || row[cost] != "0.0619" || row[cost+1] != "eur" {
+					t.Errorf("print a's first row reads %v", row[wh:])
+				}
+			case row[job] == "a":
+				if row[wh] != "" || row[cost] != "" {
+					t.Errorf("print a's second row reads %v", row[wh:])
+				}
+			case row[job] == "b":
+				if row[wh] != "80.000" || row[cost] != "" {
+					t.Errorf("print b's row reads %v", row[wh:])
+				}
+			}
+
+			first[row[job]] = true
+		}
+
+		if !first["a"] || !first["b"] {
+			t.Errorf("the export holds %v", first)
+		}
 	})
 }

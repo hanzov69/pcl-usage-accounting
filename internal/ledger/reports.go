@@ -38,6 +38,8 @@ type Filter struct {
 	Nothing bool
 	// Seen narrows to the printers the caller may see. Nil narrows nothing.
 	Seen *Seen
+	// Energy says when the cost of electricity counts in a summary.
+	Energy EnergyRule
 }
 
 // Seen is the printers a caller's reports are drawn from: the ones the
@@ -187,6 +189,9 @@ type Job struct {
 	GroupID       int64
 	GroupName     string
 	Lines         []PricedLine
+	// Energy is the electricity the print used, nil where no extension
+	// measured it.
+	Energy *Energy
 }
 
 // Jobs answers one page of prints, newest first, with what each consumed,
@@ -237,6 +242,10 @@ func (s *Store) Page(ctx context.Context, f Filter) ([]Job, error) {
 	}
 
 	if err = s.fillLines(ctx, jobs); err != nil {
+		return nil, err
+	}
+
+	if err = s.fillEnergy(ctx, jobs); err != nil {
 		return nil, err
 	}
 
@@ -372,6 +381,10 @@ func (s *Store) Job(ctx context.Context, jobID string) (Job, error) {
 	}
 
 	if err = s.fillLines(ctx, jobs); err != nil {
+		return Job{}, err
+	}
+
+	if err = s.fillEnergy(ctx, jobs); err != nil {
 		return Job{}, err
 	}
 
@@ -542,6 +555,14 @@ type Row struct {
 	CostMicros           int64
 	// UnknownUsage is how many prints have no usage line at all.
 	UnknownUsage int
+	// EnergyWh is the electricity the prints used, as far as it was
+	// measured, and Metered how many of them were. EnergyCostMicros is the
+	// part of its cost that counts, which CostMicros leaves out. A summary
+	// by material has none of the three: a print's electricity is not
+	// divided among its materials.
+	EnergyWh         float64
+	EnergyCostMicros int64
+	Metered          int
 }
 
 // Summary answers the filter's settled prints grouped by one dimension,
@@ -599,5 +620,19 @@ func (s *Store) Summary(ctx context.Context, by Dimension, f Filter) ([]Row, err
 		out = append(out, r)
 	}
 
-	return out, rows.Err()
+	if err = rows.Err(); err != nil || by == ByMaterial {
+		return out, err
+	}
+
+	// Asked apart from the lines: a print with three lines has its
+	// electricity once.
+	if err = rows.Close(); err != nil {
+		return nil, fmt.Errorf("summarize by %s: %w", by, err)
+	}
+
+	if err = s.energyOf(ctx, key, where, args, f.Energy, out); err != nil {
+		return nil, err
+	}
+
+	return out, nil
 }

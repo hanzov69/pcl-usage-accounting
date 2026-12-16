@@ -20,6 +20,7 @@ import (
 
 	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
 	"github.com/hanzov69/pcl-usage-accounting/internal/dbtest"
+	"github.com/hanzov69/pcl-usage-accounting/internal/energy"
 	"github.com/hanzov69/pcl-usage-accounting/internal/follow"
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
@@ -782,6 +783,205 @@ func TestWorkForLaterIsDoneAfterItsWaitAndNeverPilesUp(t *testing.T) {
 	if len(held) != 1 {
 		t.Error("nothing more is taken after the waiting work was done")
 	}
+}
+
+// plugs is the power extension: what it measured for each print, and how
+// many times it was asked.
+type plugs struct {
+	readings map[string]energy.Reading
+	gone     bool
+	asked    []string
+}
+
+func (p *plugs) Of(_ context.Context, deviceID, jobID string, _ time.Time) (energy.Reading, bool, bool) {
+	p.asked = append(p.asked, deviceID+"/"+jobID)
+
+	if p.gone {
+		return energy.Reading{}, false, false
+	}
+
+	reading, found := p.readings[jobID]
+
+	return reading, found, true
+}
+
+func TestAPrintsElectricityComesFromThePowerExtension(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+
+		// j0 ended before this run, with no electricity kept.
+		if _, err := store.SettleJob(ctx, ledger.Settlement{
+			Start: ledger.Start{JobID: "j0", DeviceID: "p1", Started: begun.Add(-3 * time.Hour)},
+			Ended: begun.Add(-2 * time.Hour), Outcome: event.JobFinished,
+			Attribution: charge.SourceNone, ChargeTo: charge.TargetUser, Review: charge.ReviewNone,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		devices := &fleet{devices: map[string]deviceapi.Device{"p1": printer("p1", func(map[string]json.RawMessage) {})}}
+		price := 0.05
+		power := &plugs{readings: map[string]energy.Reading{
+			"j0": {JobID: "j0", Wh: 30, MeteredS: 100},
+			"j2": {JobID: "j2", Wh: 75, MeteredS: 200, Cost: &price, Currency: "USD"},
+			// j3 is on a printer whose plug has no meter.
+			"j3": {JobID: "j3", Wh: 0, MeteredS: 0},
+		}}
+
+		settled := func(id string, offset time.Duration) []json.RawMessage {
+			return []json.RawMessage{
+				envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: id, Started: begun.Add(offset)}),
+				envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+					JobID: id, Started: begun.Add(offset), Ended: begun.Add(offset + time.Hour), Outcome: event.JobFinished, Progress: 100,
+				}),
+			}
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		windows := []busapi.Window{
+			{Events: settled("j1", 0)},
+			// The extension announces j1 by itself, a print the ledger does
+			// not hold, and one it did not measure.
+			{Events: []json.RawMessage{
+				envelope(energy.EventType, "p1", map[string]any{"job_id": "j1", "energy_wh": 120.5, "metered_sec": 3590, "cost": 0.0181, "currency": "USD"}),
+				envelope(energy.EventType, "p1", map[string]any{"job_id": "elsewhere", "energy_wh": 9, "metered_sec": 10}),
+				envelope(energy.EventType, "p1", map[string]any{"job_id": "j1x", "energy_wh": 0, "metered_sec": 0}),
+			}},
+			{Events: settled("j2", 2*time.Hour)},
+			{Events: settled("j3", 4*time.Hour)},
+			{Events: settled("j4", 6*time.Hour)},
+		}
+
+		follower := follow.New(devices,
+			func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+				defer cancel()
+
+				for _, w := range windows {
+					if windowErr := onWindow(w); windowErr != nil {
+						t.Errorf("a window was refused: %v", windowErr)
+					}
+				}
+
+				return nil
+			},
+			store, func() follow.Settings { return follow.Settings{Currency: "USD", Policy: charge.PolicyChargeUser} },
+			nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).WithPower(power)
+
+		follower.SetClock(func() time.Time { return begun.Add(24 * time.Hour) })
+
+		// What is left for later is held, and done here once the stream has
+		// been read, as far as it goes.
+		var held []func(context.Context)
+
+		follower.SetLater(func(_ context.Context, _ time.Duration, work func(context.Context)) { held = append(held, work) })
+		follower.Run(runCtx)
+
+		for len(held) > 0 {
+			work := held[0]
+			held = held[1:]
+			work(ctx)
+		}
+
+		wh := func(id string) (float64, bool) {
+			t.Helper()
+
+			job, err := store.Job(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if job.Energy == nil {
+				return 0, false
+			}
+
+			return job.Energy.Wh, true
+		}
+
+		// From the event, and so never asked for.
+		if got, ok := wh("j1"); !ok || got != 120.5 {
+			t.Errorf("j1 reads %v, %v", got, ok)
+		}
+
+		// Asked for after its print ended, and found.
+		if got, ok := wh("j2"); !ok || got != 75 {
+			t.Errorf("j2 reads %v, %v", got, ok)
+		}
+
+		// Looked back for at the start.
+		if got, ok := wh("j0"); !ok || got != 30 {
+			t.Errorf("j0 reads %v, %v", got, ok)
+		}
+
+		// Not measured, and not known to the extension: no electricity.
+		for _, id := range []string{"j3", "j4"} {
+			if got, ok := wh(id); ok {
+				t.Errorf("%s reads %v, and it has no electricity", id, got)
+			}
+		}
+
+		count := func(what string) int {
+			n := 0
+
+			for _, a := range power.asked {
+				if a == what {
+					n++
+				}
+			}
+
+			return n
+		}
+
+		// The look back is done here after the stream was read, so it asks
+		// once for every print that had no electricity by then. After it: j1
+		// never, j0 and j2 no more, j3 once more, which is told it was not
+		// measured, and j4, which the extension does not know, twice more.
+		if count("p1/j1") != 0 || count("p1/j0") != 1 || count("p1/j2") != 1 || count("p1/j3") != 2 || count("p1/j4") != 3 {
+			t.Errorf("the extension was asked for %v", power.asked)
+		}
+	})
+}
+
+func TestAServerWithoutThePowerExtensionIsAskedOnce(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+		devices := &fleet{devices: map[string]deviceapi.Device{"p1": printer("p1", func(map[string]json.RawMessage) {})}}
+		power := &plugs{gone: true}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		follower := follow.New(devices,
+			func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+				defer cancel()
+
+				return onWindow(busapi.Window{Events: []json.RawMessage{
+					envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", Started: begun}),
+					envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+						JobID: "j1", Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+					}),
+				}})
+			},
+			store, func() follow.Settings { return follow.Settings{Currency: "USD", Policy: charge.PolicyChargeUser} },
+			nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).WithPower(power)
+
+		var held []func(context.Context)
+
+		follower.SetLater(func(_ context.Context, _ time.Duration, work func(context.Context)) { held = append(held, work) })
+		follower.Run(runCtx)
+
+		for len(held) > 0 {
+			work := held[0]
+			held = held[1:]
+			work(ctx)
+		}
+
+		if job, err := store.Job(ctx, "j1"); err != nil || job.Energy != nil || job.Ended == nil {
+			t.Fatalf("the print reads %+v, %v", job, err)
+		}
+
+		if len(power.asked) != 1 {
+			t.Errorf("an extension that is not there was asked %d times, want once and not again", len(power.asked))
+		}
+	})
 }
 
 // flaky is a device door whose every second listing fails. The follower

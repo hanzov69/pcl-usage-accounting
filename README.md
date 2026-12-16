@@ -48,10 +48,31 @@ Usage Accounting finds it by itself. There is nothing to configure here.
 | --- | --- |
 | [Spool-Sync](https://github.com/Spool-Sync/connect-plugin) | Usage per spool, the filament's brand, product line and color on every print, and prices linked to your inventory. See above. |
 | [Access & Groups](https://github.com/hanzov69/pcl-access-groups) | Reports by group, such as a class, a team or a department: each print counts under the group its person was in when it ended. It also lists people who sign in through an identity provider, and gives ordinary users the access they need to open the page and see their own costs. |
+| [Connect Power Control](https://github.com/pixelplanet/connect-power-control) | The electricity each print used and what it cost, beside the filament. It needs a plug with a meter on the printer. See [Electricity](#electricity). |
 | A queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
 | [PCL-U1-Driver](https://github.com/hanzov69/PCL-U1-Driver) 0.1.9 or later | Per-head measurement on a Snapmaker U1. |
 
 Each of these is optional and is found when installed. None needs a setting here.
+
+## Electricity
+
+Where [Connect Power Control](https://github.com/pixelplanet/connect-power-control) meters a
+printer's plug, it knows what every print drew and, once you gave it a price per kWh, what that
+cost. Usage Accounting copies both onto the print when it ends, so a print's cost is its filament
+and its electricity, and the reports per person, group and printer add them up.
+
+- **The price of electricity stays in Connect Power Control**, with its night price and its
+  history. Nothing is set twice.
+- **The two extensions must mean the same money.** Connect Power Control writes a currency label
+  of its own, `EUR` until you change it. With `count_electricity` at `matching`, the default, a
+  print's electricity counts only where that label is the `currency` set here, and the page says
+  so when it is not. Set `always` if the two are the same money under different labels, or
+  `never` to see the energy and count no cost.
+- **Not measured is not zero.** A printer with no plug, or a plug with no meter, has no
+  electricity on its prints. They are left out of the energy figures and cost what their
+  filament cost.
+- The figures arrive in the event Connect Power Control publishes for each print, so allow it
+  to publish. Where it may not, this extension asks it instead, a moment after the print ends.
 
 ## On its own
 
@@ -168,7 +189,7 @@ What a print cost is not an operator's to change afterwards:
    filament you want priced apart. Prints recorded before a price existed can be priced
    afterwards from the banner on the page.
 4. Optionally set a default owner on printers people start prints at by hand.
-5. If Spool-Sync or Access & Groups is installed, restart the Prusa Connect server once after
+5. If Spool-Sync, Access & Groups or Connect Power Control is installed, restart the Prusa Connect server once after
    installing this extension. See the first of the [known limits](#known-limits).
 
 Settings (`resources.sink.usage-accounting.config`):
@@ -177,6 +198,7 @@ Settings (`resources.sink.usage-accounting.config`):
 | --- | --- | --- |
 | `currency` | `USD` | the currency code of every price and cost |
 | `failed_print_policy` | `charge_user` | who pays for a print that did not finish: `charge_user`, `overhead`, or `review` (charge the person and hold for an administrator) |
+| `count_electricity` | `matching` | when a print's electricity, measured by Connect Power Control, counts towards its cost: `matching` (where that extension's currency is `currency`), `always`, or `never` |
 
 ## Trying it
 
@@ -278,6 +300,8 @@ names a server. After a change to `openapi.json`, run `make client` and commit w
 | `internal/follow` | reads the event stream and writes the ledger |
 | `internal/spools` | asks the Spool-Sync extension what a print used and which filaments it holds |
 | `internal/groups` | asks the Access & Groups extension which group a person is in |
+| `internal/energy` | reads a print's electricity from Connect Power Control, by its event or by asking |
+| `internal/partner` | how another extension is asked, and how its absence is read |
 | `internal/routes` | the HTTP routes and every error code |
 | `migrations/` | the schema, per engine |
 | `ui/` | the page; `client/` the typed client generated from `openapi.json` |

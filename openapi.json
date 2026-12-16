@@ -466,7 +466,7 @@
       "get": {
         "operationId": "export-jobs",
         "summary": "The prints as CSV",
-        "description": "The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown, newest first. The last column, note, is the note of the price rule that priced the line. It is answered a page of prints at a time, since the host relays no answer over one mebibyte: ask with offset 0, then on by limit, until a page comes back empty. The heading row is on the page at offset 0 only, so the pages put end to end are one file. A page that would not fit one answer is refused with PAGE_TOO_LARGE: ask again with a smaller limit. A cell of text that begins with =, +, -, @, a tab or a carriage return has an apostrophe put in front, so a spreadsheet does not read it as a formula. The answer is drawn only from the printers the server lists for the caller, asked of the host with the caller as the principal: a print on a printer the caller may not see is not in it. A print on a printer the server no longer has is answered to the person it is attributed to, and otherwise only to a person who may configure the module. When the host cannot say which printers the caller may see, the call is refused with ACCESS_UNKNOWN. The host takes view_resource on the module's instance before this is called.",
+        "description": "The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown, newest first. The column note is the note of the price rule that priced the line. The last three columns are the print's electricity, written on its first row only so a column adds up: energy_wh, and energy_cost with energy_currency where that cost counts. It is answered a page of prints at a time, since the host relays no answer over one mebibyte: ask with offset 0, then on by limit, until a page comes back empty. The heading row is on the page at offset 0 only, so the pages put end to end are one file. A page that would not fit one answer is refused with PAGE_TOO_LARGE: ask again with a smaller limit. A cell of text that begins with =, +, -, @, a tab or a carriage return has an apostrophe put in front, so a spreadsheet does not read it as a formula. The answer is drawn only from the printers the server lists for the caller, asked of the host with the caller as the principal: a print on a printer the caller may not see is not in it. A print on a printer the server no longer has is answered to the person it is attributed to, and otherwise only to a person who may configure the module. When the host cannot say which printers the caller may see, the call is refused with ACCESS_UNKNOWN. The host takes view_resource on the module's instance before this is called.",
         "parameters": [
           {
             "name": "from",
@@ -1023,6 +1023,22 @@
           "unknown_usage": {
             "type": "integer",
             "description": "How many of the prints have no usage recorded."
+          },
+          "metered_prints": {
+            "type": "integer",
+            "description": "How many of the prints have their electricity measured. Always 0 in a summary by material."
+          },
+          "energy_wh": {
+            "type": "number",
+            "description": "The electricity those prints used, in watt-hours. A print's electricity is not divided among its materials, so a summary by material has none."
+          },
+          "energy_cost_micros": {
+            "type": "integer",
+            "description": "The part of that electricity's cost that counts, in millionths of the currency unit. cost_micros leaves it out."
+          },
+          "total_cost_micros": {
+            "type": "integer",
+            "description": "cost_micros and energy_cost_micros."
           }
         },
         "required": [
@@ -1032,7 +1048,11 @@
           "grams",
           "unpriced_grams",
           "cost_micros",
-          "unknown_usage"
+          "unknown_usage",
+          "metered_prints",
+          "energy_wh",
+          "energy_cost_micros",
+          "total_cost_micros"
         ]
       },
       "Summary": {
@@ -1246,7 +1266,7 @@
           },
           "cost_micros": {
             "type": "integer",
-            "description": "What it cost in all, in millionths of the currency unit."
+            "description": "What it cost in all, in millionths of the currency unit. The filament alone: total_cost_micros adds the electricity."
           },
           "unpriced": {
             "type": "boolean",
@@ -1258,6 +1278,13 @@
             "items": {
               "$ref": "#/components/schemas/Line"
             }
+          },
+          "energy": {
+            "$ref": "#/components/schemas/Energy"
+          },
+          "total_cost_micros": {
+            "type": "integer",
+            "description": "cost_micros and the cost of the print's electricity where that counts, in millionths of the currency unit."
           }
         },
         "required": [
@@ -1275,7 +1302,8 @@
           "grams",
           "cost_micros",
           "unpriced",
-          "lines"
+          "lines",
+          "total_cost_micros"
         ]
       },
       "JobPage": {
@@ -1810,6 +1838,42 @@
           }
         },
         "description": "The note of a price rule."
+      },
+      "Energy": {
+        "type": "object",
+        "description": "The electricity one print used, as an extension that reads the printer's power plug measured it.",
+        "properties": {
+          "wh": {
+            "type": "number",
+            "description": "The energy, in watt-hours."
+          },
+          "metered_s": {
+            "type": "integer",
+            "description": "For how many seconds of the print the plug gave a reading."
+          },
+          "cost_micros": {
+            "type": "integer",
+            "description": "What the measuring extension says it cost, in millionths of currency. Absent where that extension has no price for electricity."
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency the measuring extension names, a label of its own settings."
+          },
+          "counted": {
+            "type": "boolean",
+            "description": "Whether cost_micros is part of what the print cost. The setting count_electricity decides: where the currencies match, always or never."
+          },
+          "source": {
+            "type": "string",
+            "description": "The extension that measured it, such as power-control."
+          }
+        },
+        "required": [
+          "wh",
+          "metered_s",
+          "counted",
+          "source"
+        ]
       }
     },
     "responses": {

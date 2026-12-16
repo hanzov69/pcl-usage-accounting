@@ -76,6 +76,7 @@ import (
 	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
 
 	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
+	"github.com/hanzov69/pcl-usage-accounting/internal/energy"
 	"github.com/hanzov69/pcl-usage-accounting/internal/follow"
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
@@ -133,9 +134,14 @@ type Settings struct {
 	Currency string `json:"currency"`
 	// FailedPrintPolicy is what happens to a print that did not finish.
 	FailedPrintPolicy string `json:"failed_print_policy"`
+	// CountElectricity is when the cost of a print's electricity, as the
+	// power extension measured it, counts towards what the print cost.
+	CountElectricity string `json:"count_electricity"`
 }
 
 var errPolicy = errors.New("failed_print_policy must be charge_user, overhead or review")
+
+var errElectricity = errors.New("count_electricity must be matching, always or never")
 
 // errNoDatabase refuses a start without a database grant: the module has
 // nowhere to keep the ledger.
@@ -151,7 +157,7 @@ func settings() follow.Settings {
 		return *current
 	}
 
-	return follow.Settings{Currency: defaultCurrency, Policy: charge.Policy(defaultPolicy)}
+	return follow.Settings{Currency: defaultCurrency, Policy: charge.Policy(defaultPolicy), Electricity: ledger.EnergyMatching}
 }
 
 //go:embed openapi.json
@@ -274,6 +280,14 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					}
 				})
 
+				// The power extension, asked the same way and as optional.
+				powerOf := energy.New(routesapi.NewClient(conn), func(ctx context.Context, what, why string) {
+					if _, already := said.LoadOrStore("power: "+why, true); !already {
+						log.InfoContext(ctx, "the power extension did not answer, so prints are entered without their electricity",
+							"route", what, "why", why)
+					}
+				})
+
 				follower := follow.NewWithSpools(deviceapi.NewClient(conn),
 					func(ctx context.Context, p busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
 						return busapi.Subscribe(ctx, conn, p, onWindow)
@@ -286,7 +300,7 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 						if emitErr := bus.Emit(ctx, recordedEndpoint, r.JobID, r); emitErr != nil {
 							log.DebugContext(ctx, "the print was not announced", "job", r.JobID, "error", emitErr)
 						}
-					}, log)
+					}, log).WithPower(powerOf)
 
 				opened.swap(db,
 					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log).
@@ -322,6 +336,15 @@ func read(sent Settings) (follow.Settings, error) {
 
 	if out.Policy == "" {
 		out.Policy = charge.Policy(defaultPolicy)
+	}
+
+	out.Electricity = ledger.EnergyMode(strings.ToLower(strings.TrimSpace(sent.CountElectricity)))
+	if out.Electricity == "" {
+		out.Electricity = ledger.EnergyMatching
+	}
+
+	if !out.Electricity.Valid() {
+		return follow.Settings{}, fmt.Errorf("%w, and it is %q", errElectricity, sent.CountElectricity)
 	}
 
 	if !out.Policy.Valid() {
