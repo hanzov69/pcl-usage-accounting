@@ -28,6 +28,12 @@ type Rule struct {
 	// OpenPrintTag material id. A rule that names one matches by it alone,
 	// so renaming the filament where it is kept does not lose its price.
 	MaterialUUID string
+	// Source is the extension that keeps the filament MaterialUUID names,
+	// such as spool-sync. Two extensions may give different filaments the
+	// same id, so a rule that names one prices only what that extension
+	// said. It is empty for a rule written before the source was kept,
+	// which matches the id wherever it is kept.
+	Source string
 	// Brand, Name and Color narrow to a maker, a product line and a color,
 	// as the spool extension names them: Polymaker, PETG, White.
 	Brand string
@@ -42,10 +48,13 @@ type Rule struct {
 // Material is what is known of the filament a usage line consumed.
 type Material struct {
 	MaterialUUID string
-	Brand        string
-	Name         string
-	Color        string
-	Type         string
+	// Source is the extension that said which filament this is, and empty
+	// where a person said it.
+	Source string
+	Brand  string
+	Name   string
+	Color  string
+	Type   string
 }
 
 // The weight of each field in a rule's specificity. An exact filament beats
@@ -91,6 +100,12 @@ func match(r Rule, m Material) (int, bool) {
 		// what the filament was called when the rule was written, kept to
 		// show a person, and take no part in the match.
 		if !strings.EqualFold(r.MaterialUUID, m.MaterialUUID) {
+			return 0, false
+		}
+
+		// The same id in another extension is another filament. Where
+		// either side does not say where it is kept, the id decides.
+		if r.Source != "" && m.Source != "" && !strings.EqualFold(r.Source, m.Source) {
 			return 0, false
 		}
 

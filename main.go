@@ -342,7 +342,7 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 
 				opened.swap(db,
 					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log).
-						WithFilaments(spoolsOf, materialsOf).WithFleet(deviceapi.NewClient(conn)),
+						WithFilaments(spoolsOf, materialsOf, hubOf).WithFleet(deviceapi.NewClient(conn)),
 					follower.Run)
 
 				fmt.Fprintf(os.Stderr, "%s keeps its ledger in %s at schema version %d\n",

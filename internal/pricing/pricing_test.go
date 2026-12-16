@@ -116,3 +116,41 @@ func TestAColorIsANumberOrAPlainName(t *testing.T) {
 		}
 	}
 }
+
+// TestTheSameFilamentKeptInThreeExtensionsHasThreePrices: each extension
+// that keeps spools holds the filament under the same id, and each has a
+// price of its own.
+func TestTheSameFilamentKeptInThreeExtensionsHasThreePrices(t *testing.T) {
+	book := []pricing.Rule{
+		{ID: 1, Type: "PLA", MicrosPerGram: 20_000},
+		{ID: 2, MaterialUUID: "same", Source: "spool-sync", MicrosPerGram: 31_000},
+		{ID: 3, MaterialUUID: "same", Source: "materials", MicrosPerGram: 32_000},
+		{ID: 4, MaterialUUID: "same", Source: "filament-hub", MicrosPerGram: 33_000},
+		// Spoolman numbers its spools from one, and so may another.
+		{ID: 5, MaterialUUID: "7", Source: "filament-hub", MicrosPerGram: 40_000},
+		// Written before the source was kept: the id wherever it is kept.
+		{ID: 6, MaterialUUID: "old", MicrosPerGram: 50_000},
+	}
+
+	cases := []struct {
+		name string
+		m    pricing.Material
+		want int64
+	}{
+		{"the first extension's price", pricing.Material{Type: "PLA", MaterialUUID: "same", Source: "spool-sync"}, 2},
+		{"the second's", pricing.Material{Type: "PLA", MaterialUUID: "SAME", Source: "Materials"}, 3},
+		{"the third's", pricing.Material{Type: "PLA", MaterialUUID: "same", Source: "filament-hub"}, 4},
+		{"an extension with no price of its own falls to the type", pricing.Material{Type: "PLA", MaterialUUID: "same", Source: "another"}, 1},
+		{"a person who named it by id gets the newest", pricing.Material{Type: "PLA", MaterialUUID: "same"}, 4},
+		{"a spool number is one extension's", pricing.Material{Type: "PLA", MaterialUUID: "7", Source: "filament-hub"}, 5},
+		{"and nobody else's", pricing.Material{Type: "PLA", MaterialUUID: "7", Source: "materials"}, 1},
+		{"a rule without a source prices the id anywhere", pricing.Material{Type: "PLA", MaterialUUID: "old", Source: "materials"}, 6},
+	}
+
+	for _, c := range cases {
+		got, ok := pricing.Resolve(book, c.m)
+		if !ok || got.ID != c.want {
+			t.Errorf("%s: got rule %d (found %v), want %d", c.name, got.ID, ok, c.want)
+		}
+	}
+}

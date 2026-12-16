@@ -399,23 +399,26 @@ func filter(w http.ResponseWriter, r *http.Request) (ledger.Filter, bool) {
 }
 
 type lineBody struct {
-	ID            int64   `json:"id"`
-	Tool          string  `json:"tool"`
-	Material      string  `json:"material"`
-	Brand         string  `json:"brand,omitempty"`
-	Name          string  `json:"name,omitempty"`
-	Color         string  `json:"color,omitempty"`
-	SpoolID       string  `json:"spool_id,omitempty"`
-	SpoolSource   string  `json:"spool_source,omitempty"`
-	MaterialUUID  string  `json:"material_uuid,omitempty"`
-	MM            float64 `json:"mm"`
-	Grams         float64 `json:"grams"`
-	Source        string  `json:"source"`
-	Priced        bool    `json:"priced"`
-	RuleID        int64   `json:"rule_id,omitempty"`
-	MicrosPerGram int64   `json:"micros_per_gram,omitempty"`
-	CostMicros    int64   `json:"cost_micros"`
-	Currency      string  `json:"currency,omitempty"`
+	ID          int64  `json:"id"`
+	Tool        string `json:"tool"`
+	Material    string `json:"material"`
+	Brand       string `json:"brand,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Color       string `json:"color,omitempty"`
+	SpoolID     string `json:"spool_id,omitempty"`
+	SpoolSource string `json:"spool_source,omitempty"`
+	// FilamentSource is the extension that keeps the filament MaterialUUID
+	// names, which decides the price where two extensions hold it.
+	FilamentSource string  `json:"filament_source,omitempty"`
+	MaterialUUID   string  `json:"material_uuid,omitempty"`
+	MM             float64 `json:"mm"`
+	Grams          float64 `json:"grams"`
+	Source         string  `json:"source"`
+	Priced         bool    `json:"priced"`
+	RuleID         int64   `json:"rule_id,omitempty"`
+	MicrosPerGram  int64   `json:"micros_per_gram,omitempty"`
+	CostMicros     int64   `json:"cost_micros"`
+	Currency       string  `json:"currency,omitempty"`
 	// Note is the note of the price that priced the line.
 	Note string `json:"note,omitempty"`
 }
@@ -480,7 +483,8 @@ func jobOf(j ledger.Job, rule ledger.EnergyRule) jobBody {
 		out.Unpriced = out.Unpriced || !l.Priced
 		out.Lines = append(out.Lines, lineBody{
 			ID: l.ID, Brand: l.Brand, Name: l.Name, Color: l.Color, SpoolID: l.SpoolID, SpoolSource: l.SpoolSource,
-			Tool: l.Tool, Material: l.Material, MaterialUUID: l.MaterialUUID, MM: l.MM, Grams: l.Grams,
+			FilamentSource: l.FilamentSource,
+			Tool:           l.Tool, Material: l.Material, MaterialUUID: l.MaterialUUID, MM: l.MM, Grams: l.Grams,
 			Source: string(l.Source), Priced: l.Priced, RuleID: l.RuleID, MicrosPerGram: l.MicrosPerGram,
 			CostMicros: l.CostMicros, Currency: l.Currency, Note: l.Note,
 		})
@@ -1040,6 +1044,8 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 		Brand        string `json:"brand"`
 		Name         string `json:"name"`
 		Color        string `json:"color"`
+		// FilamentSource names where a filament given by id is kept.
+		FilamentSource string `json:"filament_source"`
 	}
 
 	if !read(w, r, &body) {
@@ -1048,6 +1054,7 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 
 	if !named(w, r, &body.Color, map[string]*string{
 		"material_uuid": &body.MaterialUUID, "brand": &body.Brand, "name": &body.Name,
+		"filament_source": &body.FilamentSource,
 	}) {
 		return
 	}
@@ -1065,9 +1072,12 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = rt.store.SetLineMaterial(r.Context(), id, line, ledger.Filament{
-		MaterialUUID: body.MaterialUUID, Brand: body.Brand, Name: body.Name, Color: body.Color,
-	}, rt.who(r), rt.settings().Currency, rt.administrator(r))
+	said := ledger.Filament{MaterialUUID: body.MaterialUUID, Brand: body.Brand, Name: body.Name, Color: body.Color}
+	if said.MaterialUUID != "" {
+		said.Source = body.FilamentSource
+	}
+
+	err = rt.store.SetLineMaterial(r.Context(), id, line, said, rt.who(r), rt.settings().Currency, rt.administrator(r))
 
 	switch {
 	case errors.Is(err, ledger.ErrPriced):
@@ -1142,10 +1152,14 @@ func ruleOf(r ledger.Rule) ruleBody {
 	}
 }
 
-// listFilaments answers the filaments an extension that keeps spools has
-// stock of, so a price is written by picking one and not by typing its name
-// again. Without such an extension it answers none, and prices are written
-// by name.
+// maxFilaments is the most filaments the picker is answered, across every
+// extension asked.
+const maxFilaments = 5000
+
+// listFilaments answers the filaments every extension that keeps spools has
+// stock of, each with the extension it is kept in, so a price is written by
+// picking one and not by typing its name again. Without such an extension
+// it answers none, and prices are written by name.
 func (rt *Routes) listFilaments(w http.ResponseWriter, r *http.Request) {
 	type filamentBody struct {
 		UUID  string `json:"uuid"`
@@ -1153,16 +1167,20 @@ func (rt *Routes) listFilaments(w http.ResponseWriter, r *http.Request) {
 		Name  string `json:"name"`
 		Type  string `json:"type"`
 		Color string `json:"color"`
+		// Source is the extension that keeps it. The same filament kept in
+		// two extensions is listed once for each.
+		Source string `json:"source"`
+		// SpoolID is set where the extension lists spools and not
+		// filaments: the id is then that of one spool.
+		SpoolID string `json:"spool_id,omitempty"`
 	}
 
 	out := []filamentBody{}
-	available := false
+	sources := []string{}
 
 	// The stock is for whoever writes the prices. A person who sees only
 	// their own prints is answered none of it.
 	_, restricted := rt.own(r)
-
-	source := ""
 
 	if !restricted {
 		for _, kept := range rt.filaments {
@@ -1171,17 +1189,31 @@ func (rt *Routes) listFilaments(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			available, source = true, kept.Source()
+			sources = append(sources, kept.Source())
 
 			for _, f := range held {
-				out = append(out, filamentBody{UUID: f.UUID, Brand: f.Brand, Name: f.Name, Type: f.Type, Color: f.ColorRGBA})
-			}
+				if len(out) == maxFilaments {
+					break
+				}
 
-			break
+				out = append(out, filamentBody{
+					UUID: f.UUID, Brand: f.Brand, Name: f.Name, Type: f.Type, Color: f.ColorRGBA,
+					Source: kept.Source(), SpoolID: f.SpoolID,
+				})
+			}
 		}
 	}
 
-	answer(w, http.StatusOK, map[string]any{"available": available, "source": source, "filaments": out})
+	// source is the first of sources, for a page written when one
+	// extension was asked.
+	source := ""
+	if len(sources) > 0 {
+		source = sources[0]
+	}
+
+	answer(w, http.StatusOK, map[string]any{
+		"available": len(sources) > 0, "source": source, "sources": sources, "filaments": out,
+	})
 }
 
 func (rt *Routes) prices(w http.ResponseWriter, r *http.Request) {

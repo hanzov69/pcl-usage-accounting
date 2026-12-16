@@ -903,7 +903,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 
 	for _, priced := range f.linesOf(ctx, spools.Print{JobID: data.JobID, DeviceID: deviceID}, usage.Resolve(print)) {
 		rule, ok := pricing.Resolve(book, pricing.Material{
-			MaterialUUID: priced.MaterialUUID, Type: priced.Material,
+			MaterialUUID: priced.MaterialUUID, Source: priced.SpoolSource, Type: priced.Material,
 			Brand: priced.Brand, Name: priced.Name, Color: priced.Color,
 		})
 		if ok {

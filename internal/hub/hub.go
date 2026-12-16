@@ -12,6 +12,7 @@ package hub
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -130,10 +131,13 @@ func (c *Client) Named(ctx context.Context, print spools.Print) (uses []spools.U
 		return nil, len(body.Bookings) > 0 && !waiting && c.holds(body.Bookings, print.JobID), true
 	}
 
-	spoolOf := c.spools(ctx)
+	spoolOf, _ := c.spools(ctx)
 
 	for _, b := range of {
-		u := spools.Use{Tool: text(b.Tool), SpoolID: strconv.FormatInt(b.SpoolID, 10), Source: Source, LengthMM: b.LengthMM}
+		// The extension passes no id of the filament a spool is of, so the
+		// spool's own id is what a price is linked to.
+		id := strconv.FormatInt(b.SpoolID, 10)
+		u := spools.Use{Tool: text(b.Tool), SpoolID: id, MaterialUUID: id, Source: Source, LengthMM: b.LengthMM}
 
 		if s, known := spoolOf[b.SpoolID]; known {
 			u.Brand, u.Name, u.Material = text(s.Vendor), text(s.Filament), text(s.Material)
@@ -144,6 +148,41 @@ func (c *Client) Named(ctx context.Context, print spools.Print) (uses []spools.U
 	}
 
 	return uses, !waiting, true
+}
+
+// Source is how a line and a price rule name this extension.
+func (c *Client) Source() string { return Source }
+
+// Filaments answers the spools the extension lists from Spoolman, each as a
+// filament a price can be linked to by the spool's id: the extension passes
+// no id of the filament itself. It answers false where the extension is not
+// installed or cannot reach Spoolman.
+func (c *Client) Filaments(ctx context.Context) ([]spools.Filament, bool) {
+	held, read := c.spools(ctx)
+	if !read {
+		return nil, false
+	}
+
+	ids := make([]int64, 0, len(held))
+	for id := range held {
+		if id > 0 {
+			ids = append(ids, id)
+		}
+	}
+
+	slices.Sort(ids)
+
+	out := make([]spools.Filament, 0, len(ids))
+
+	for _, id := range ids {
+		s, spoolID := held[id], strconv.FormatInt(id, 10)
+		out = append(out, spools.Filament{
+			UUID: spoolID, SpoolID: spoolID, Brand: text(s.Vendor), Name: text(s.Filament), Type: text(s.Material),
+			ColorRGBA: color(s.Colour),
+		})
+	}
+
+	return out, true
 }
 
 // holds says the bookings include one of the print.
@@ -160,12 +199,12 @@ func (c *Client) holds(bookings []booking, jobID string) bool {
 // spools answers every spool the extension lists, by Spoolman's id. A list
 // that was read is kept for a minute. One that could not be read is no
 // spools, and a use then carries its spool's id and nothing more.
-func (c *Client) spools(ctx context.Context) map[int64]spool {
+func (c *Client) spools(ctx context.Context) (map[int64]spool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.held != nil && c.now().Sub(c.readAt) < spoolsKept {
-		return c.held
+		return c.held, true
 	}
 
 	var body struct {
@@ -173,7 +212,7 @@ func (c *Client) spools(ctx context.Context) map[int64]spool {
 	}
 
 	if !c.asks.Get(ctx, "/spools", "", &body) {
-		return nil
+		return nil, false
 	}
 
 	out := make(map[int64]spool, len(body.Spools))
@@ -183,7 +222,7 @@ func (c *Client) spools(ctx context.Context) map[int64]spool {
 
 	c.held, c.readAt = out, c.now()
 
-	return out
+	return out, true
 }
 
 // color is Spoolman's color, six or eight hexadecimal digits with or without

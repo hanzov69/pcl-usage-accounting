@@ -80,6 +80,9 @@ type Filament struct {
 	Name      string `json:"name"`
 	Type      string `json:"type"`
 	ColorRGBA string `json:"color_rgba"`
+	// SpoolID is set by an extension that lists spools and no filaments:
+	// UUID is then the id of one spool, and this says so to a person.
+	SpoolID string `json:"-"`
 }
 
 // Caller makes a call to another module, as routesapi.Client does.

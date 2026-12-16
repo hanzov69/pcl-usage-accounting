@@ -123,7 +123,9 @@ says a few seconds after the print which Spoolman spool it booked the print on.
 
 A print's line takes the most specific price that fits it:
 
-1. the price for that exact filament, by its id in Spool-Sync or Materials;
+1. the price for that exact filament, by its id in the extension that named it on the print:
+   Spool-Sync, Materials, or for Filament hub the Spoolman spool. The same filament kept in
+   two of them has a price in each, and a print takes the one of the extension that named it;
 2. a price that names its brand, product line or color;
 3. the price for its material type alone.
 

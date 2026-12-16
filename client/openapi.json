@@ -313,6 +313,10 @@
           "note": {
             "type": "string",
             "description": "The note of the price rule that priced the line, as it reads now."
+          },
+          "filament_source": {
+            "type": "string",
+            "description": "The extension that keeps the filament material_uuid names, such as spool-sync, materials or filament-hub. It decides the price where two extensions hold a filament of the same id. Empty where the filament is named by its names alone."
           }
         },
         "required": [
@@ -641,6 +645,10 @@
           "color": {
             "type": "string",
             "description": "The color: a number as # and 6 or 8 hexadecimal digits, or a plain name of letters, digits, spaces and common punctuation, 40 characters at most. Anything else is refused."
+          },
+          "filament_source": {
+            "type": "string",
+            "description": "The extension that keeps the filament material_uuid names, such as spool-sync, materials or filament-hub. It decides the price where two extensions hold a filament of the same id. Empty where the filament is named by its names alone."
           }
         },
         "required": [],
@@ -651,7 +659,7 @@
         "properties": {
           "uuid": {
             "type": "string",
-            "description": "The filament's id in the spool extension."
+            "description": "The filament's id in the extension that keeps it. For filament-hub, which lists spools and no filaments, the id of one spool."
           },
           "brand": {
             "type": "string",
@@ -668,6 +676,14 @@
           "color": {
             "type": "string",
             "description": "The color, as #RRGGBB."
+          },
+          "source": {
+            "type": "string",
+            "description": "The extension that keeps it, such as spool-sync, materials or filament-hub. A filament kept in two extensions is listed once for each, and each has a price of its own."
+          },
+          "spool_id": {
+            "type": "string",
+            "description": "Set where the extension lists spools and no filaments: the spool the id names."
           }
         },
         "required": [
@@ -675,7 +691,8 @@
           "brand",
           "name",
           "type",
-          "color"
+          "color",
+          "source"
         ]
       },
       "Filaments": {
@@ -683,15 +700,22 @@
         "properties": {
           "available": {
             "type": "boolean",
-            "description": "Whether the spool extension could be asked. false means prices are written by name."
+            "description": "Whether any extension that keeps spools could be asked. false means prices are written by name."
           },
           "source": {
             "type": "string",
-            "description": "The extension the filaments are kept in, such as spool-sync or materials. Empty when none."
+            "description": "The first of sources, for a caller written when one extension was asked. Empty when none."
+          },
+          "sources": {
+            "type": "array",
+            "description": "Every extension that answered, such as spool-sync, materials and filament-hub, in the order a print's filament is asked of them.",
+            "items": {
+              "type": "string"
+            }
           },
           "filaments": {
             "type": "array",
-            "description": "The filaments it has stock of.",
+            "description": "The filaments they have stock of, each with the extension that keeps it.",
             "items": {
               "$ref": "#/components/schemas/HeldFilament"
             }
@@ -700,6 +724,7 @@
         "required": [
           "available",
           "source",
+          "sources",
           "filaments"
         ]
       },
@@ -1205,7 +1230,7 @@
       "get": {
         "operationId": "list-filaments",
         "summary": "The filaments a price can be written for",
-        "description": "The filaments the spool extension has stock of, so a price is written by picking one and is then matched by the filament's id. Without that extension it answers none, and prices are written by brand, product line, color and type. A caller who may not operate the module is answered none. The host takes view_resource on the module's instance before this is called.",
+        "description": "The filaments every installed extension that keeps spools has stock of (Spool-Sync, Materials, Filament hub), each with the extension that keeps it, so a price is written by picking one and is then matched by that filament's id in that extension. The same filament kept in two extensions is listed twice and priced twice. Without such an extension it answers none, and prices are written by brand, product line, color and type. A caller who may not operate the module is answered none. The host takes view_resource on the module's instance before this is called.",
         "responses": {
           "200": {
             "description": "The filaments.",

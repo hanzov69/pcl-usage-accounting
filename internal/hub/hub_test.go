@@ -164,3 +164,42 @@ func TestAHubThatCannotSay(t *testing.T) {
 		t.Errorf("a print with no id was asked for: %v", nobody.asked)
 	}
 }
+
+// TestTheSpoolsAreListedAsFilamentsToPrice: each spool is a filament a price
+// is linked to by the spool's id, in the order of the ids.
+func TestTheSpoolsAreListedAsFilamentsToPrice(t *testing.T) {
+	ext := &extension{answers: map[string]string{"/spools": stock}}
+	client := hub.New(ext, nil)
+
+	if client.Source() != "filament-hub" {
+		t.Errorf("the source reads %q", client.Source())
+	}
+
+	got, there := client.Filaments(context.Background())
+	if !there || len(got) != 3 {
+		t.Fatalf("the filaments read %+v, %v", got, there)
+	}
+
+	want := spools.Filament{UUID: "7", SpoolID: "7", Brand: "Prusament", Name: "Galaxy Black", Type: "PLA", ColorRGBA: "#101014"}
+	if got[0] != want {
+		t.Errorf("the first reads %+v, want %+v", got[0], want)
+	}
+
+	// A color that is no color is none, and the spool is still listed.
+	if got[1].UUID != "9" || got[1].ColorRGBA != "#F8FAF8FF" || got[2].UUID != "11" || got[2].ColorRGBA != "" {
+		t.Errorf("the rest read %+v", got[1:])
+	}
+
+	// A spool of a print carries the same id, so its line finds the price.
+	ext.answers["/bookings"] = `{"bookings":[{"job_id":"j1","device":"p1","tool":"0","length_mm":100,"state":"sent","spool_id":7}]}`
+
+	uses, _, asked := client.Named(context.Background(), spools.Print{JobID: "j1", DeviceID: "p1"})
+	if !asked || len(uses) != 1 || uses[0].MaterialUUID != got[0].UUID || uses[0].Source != client.Source() {
+		t.Errorf("the print's spool reads %+v", uses)
+	}
+
+	// Where the extension is not there, there is nothing to list.
+	if _, there = hub.New(&extension{status: map[string]int{"/spools": http.StatusNotFound}}, nil).Filaments(context.Background()); there {
+		t.Error("an extension that is not installed listed filaments")
+	}
+}

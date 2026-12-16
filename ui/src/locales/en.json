@@ -91,7 +91,7 @@
   "usage-accounting.prints.more": "Show more",
   "usage-accounting.prints.shown": "{shown} of {total}",
 
-  "usage-accounting.prices.note": "A price applies to the filament it names. Changing a price affects prints from then on. A filament picked from the spool extension is priced by its id, so every print on a spool of it gets this price. A price for a material type alone covers everything else of that type: add one for each type you print, so nothing goes without a cost. Prints already recorded keep the price they were given.",
+  "usage-accounting.prices.note": "A price applies to the filament it names. Changing a price affects prints from then on. A filament picked from an extension that keeps spools is priced by its id there, so every print that extension names it on gets this price. The same filament kept in two extensions has a price in each. A price for a material type alone covers everything else of that type: add one for each type you print, so nothing goes without a cost. Prints already recorded keep the price they were given.",
   "usage-accounting.prices.type": "Type, such as PLA",
   "usage-accounting.prices.brand": "Brand",
   "usage-accounting.prices.name": "Product line",
@@ -102,6 +102,8 @@
   "usage-accounting.prices.byName": "Write by name",
   "usage-accounting.held.spool-sync": "Spool-Sync",
   "usage-accounting.held.materials": "Materials",
+  "usage-accounting.held.filament-hub": "Filament hub",
+  "usage-accounting.held.spool": "spool {id}",
   "usage-accounting.prices.perKg": "{currency} per kg",
   "usage-accounting.prices.add": "Add price",
   "usage-accounting.prices.edit": "Edit",

@@ -1485,3 +1485,149 @@ func TestAnUnchangedCursorIsNotWrittenAgain(t *testing.T) {
 			nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).Run(ctx)
 	})
 }
+
+// TestAFilamentKeptInSeveralExtensionsIsPricedByTheOneThatNamedIt: a farm
+// trying three extensions that keep spools has the same filament in each,
+// under the same id and with a price of its own in each. A print's line is
+// named by the first that answers and priced by that one's price, and what
+// a later one says changes nothing.
+func TestAFilamentKeptInSeveralExtensionsIsPricedByTheOneThatNamedIt(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+
+		price := map[string]ledger.Rule{}
+
+		for source, micros := range map[string]int64{"": 20_000, spools.Source: 31_000, "materials": 32_000, "filament-hub": 33_000} {
+			rule := pricing.Rule{MaterialUUID: "same", MicrosPerGram: micros}
+			if source == "" {
+				rule = pricing.Rule{Type: "PLA", MicrosPerGram: micros}
+			}
+
+			kept, err := store.AddRule(ctx, rule, "", source)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			price[source] = kept
+		}
+
+		// A price for the same id in another extension sits beside the
+		// others and replaces none of them.
+		if book, err := store.Book(ctx); err != nil || len(book) != 4 {
+			t.Fatalf("the book holds %d rules, %v", len(book), err)
+		}
+
+		devices := &fleet{devices: map[string]deviceapi.Device{
+			"p1": printer("p1", func(s map[string]json.RawMessage) {
+				tool(s, "0", connectorapi.MaterialAbbreviation, "PLA")
+				tool(s, "0", connectorapi.OdometerE, 0.0)
+				tool(s, "0", connectorapi.OdometerID, 1)
+			}),
+		}}
+
+		use := func(source string, grams float64) spools.Use {
+			return spools.Use{
+				Tool: "0", SpoolID: "s-" + source, Brand: "Prusament", Name: "Galaxy Black", Material: "PLA",
+				MaterialUUID: "same", Grams: grams, LengthMM: 3000, Source: source, Measure: usage.SourceSpoolSync,
+			}
+		}
+
+		// printed runs one print of 3000 mm past a follower built by with,
+		// does the work it left for later, and answers its one line.
+		printed := func(jobID string, first follow.Spools, with func(*follow.Follower) *follow.Follower) ledger.PricedLine {
+			t.Helper()
+
+			runCtx, cancel := context.WithCancel(ctx)
+			subscribe := func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+				defer cancel()
+
+				for _, w := range []busapi.Window{
+					{Events: []json.RawMessage{envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: jobID, Started: begun})}},
+					{Telemetry: []json.RawMessage{sample("p1", "0", connectorapi.OdometerE, 3000.0)}},
+					{Events: []json.RawMessage{envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+						JobID: jobID, Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+					})}},
+				} {
+					if windowErr := onWindow(w); windowErr != nil {
+						t.Errorf("a window was refused: %v", windowErr)
+					}
+				}
+
+				return nil
+			}
+
+			follower := with(follow.NewWithSpools(devices, subscribe, store,
+				func() follow.Settings { return follow.Settings{Currency: "USD", Policy: charge.PolicyChargeUser} },
+				nil, nil, first, nil, slog.New(slog.NewTextHandler(io.Discard, nil))))
+			follower.SetPause(func(context.Context) {})
+
+			var held []func(context.Context)
+
+			follower.SetLater(func(_ context.Context, _ time.Duration, work func(context.Context)) { held = append(held, work) })
+			follower.Run(runCtx)
+
+			for len(held) > 0 {
+				work := held[0]
+				held = held[1:]
+				work(ctx)
+			}
+
+			job, err := store.Job(ctx, jobID)
+			if err != nil || len(job.Lines) != 1 {
+				t.Fatalf("print %s reads %+v, %v", jobID, job.Lines, err)
+			}
+
+			return job.Lines[0]
+		}
+
+		sync := func() *counted {
+			return &counted{uses: map[string][]spools.Use{
+				"all": {use(spools.Source, 10)}, "two": {}, "one": {},
+			}, asked: map[string]int{}}
+		}
+		materials := &naming{uses: []spools.Use{use("materials", 0)}}
+		hub := func() *slow { return &slow{turns: []turn{{final: true, uses: []spools.Use{use("filament-hub", 0)}}}} }
+		own := usage.Grams(3000, "PLA")
+
+		// All three know the filament: the first to be asked names it.
+		all := printed("all", sync(), func(f *follow.Follower) *follow.Follower { return f.AlsoSpools(materials).AlsoLate(hub()) })
+		if all.SpoolSource != spools.Source || all.FilamentSource != spools.Source || all.Grams != 10 ||
+			all.RuleID != price[spools.Source].ID || all.CostMicros != pricing.Cost(10, 31_000) {
+			t.Errorf("with all three the line reads %+v", all)
+		}
+
+		// The first has nothing to say of this print: the second names it,
+		// at this module's own weight and the second's price.
+		two := printed("two", sync(), func(f *follow.Follower) *follow.Follower { return f.AlsoSpools(materials).AlsoLate(hub()) })
+		if two.SpoolSource != "materials" || two.FilamentSource != "materials" || two.Grams != own ||
+			two.RuleID != price["materials"].ID || two.CostMicros != pricing.Cost(own, 32_000) {
+			t.Errorf("with the first silent the line reads %+v", two)
+		}
+
+		// Only the one that answers later knows it: the line is entered at
+		// the price of its type, and takes that extension's price once named.
+		one := printed("one", sync(), func(f *follow.Follower) *follow.Follower { return f.AlsoLate(hub()) })
+		if one.SpoolSource != "filament-hub" || one.FilamentSource != "filament-hub" || one.MaterialUUID != "same" ||
+			one.Grams != own || one.RuleID != price["filament-hub"].ID || one.CostMicros != pricing.Cost(own, 33_000) {
+			t.Errorf("with only the last the line reads %+v", one)
+		}
+
+		// A new price for the filament in one extension replaces that
+		// extension's and leaves the other two in force.
+		if _, err := store.AddRule(ctx, pricing.Rule{MaterialUUID: "same", MicrosPerGram: 35_000}, "", "materials"); err != nil {
+			t.Fatal(err)
+		}
+
+		book, err := store.Book(ctx)
+		if err != nil || len(book) != 4 {
+			t.Fatalf("after a new price the book holds %d rules, %v", len(book), err)
+		}
+
+		for _, r := range book {
+			if r.Source == "materials" && r.MicrosPerGram != 35_000 {
+				t.Errorf("the replaced price reads %+v", r)
+			}
+		}
+	})
+}

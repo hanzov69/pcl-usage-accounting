@@ -53,7 +53,7 @@ export interface paths {
         };
         /**
          * The filaments a price can be written for
-         * @description The filaments the spool extension has stock of, so a price is written by picking one and is then matched by the filament's id. Without that extension it answers none, and prices are written by brand, product line, color and type. A caller who may not operate the module is answered none. The host takes view_resource on the module's instance before this is called.
+         * @description The filaments every installed extension that keeps spools has stock of (Spool-Sync, Materials, Filament hub), each with the extension that keeps it, so a price is written by picking one and is then matched by that filament's id in that extension. The same filament kept in two extensions is listed twice and priced twice. Without such an extension it answers none, and prices are written by brand, product line, color and type. A caller who may not operate the module is answered none. The host takes view_resource on the module's instance before this is called.
          */
         get: operations["list-filaments"];
         put?: never;
@@ -445,6 +445,8 @@ export interface components {
             currency?: string;
             /** @description The note of the price rule that priced the line, as it reads now. */
             note?: string;
+            /** @description The extension that keeps the filament material_uuid names, such as spool-sync, materials or filament-hub. It decides the price where two extensions hold a filament of the same id. Empty where the filament is named by its names alone. */
+            filament_source?: string;
         };
         Job: {
             /** @description The id the host gives the print. */
@@ -580,9 +582,11 @@ export interface components {
             name?: string;
             /** @description The color: a number as # and 6 or 8 hexadecimal digits, or a plain name of letters, digits, spaces and common punctuation, 40 characters at most. Anything else is refused. */
             color?: string;
+            /** @description The extension that keeps the filament material_uuid names, such as spool-sync, materials or filament-hub. It decides the price where two extensions hold a filament of the same id. Empty where the filament is named by its names alone. */
+            filament_source?: string;
         };
         HeldFilament: {
-            /** @description The filament's id in the spool extension. */
+            /** @description The filament's id in the extension that keeps it. For filament-hub, which lists spools and no filaments, the id of one spool. */
             uuid: string;
             /** @description The maker. */
             brand: string;
@@ -592,13 +596,19 @@ export interface components {
             type: string;
             /** @description The color, as #RRGGBB. */
             color: string;
+            /** @description The extension that keeps it, such as spool-sync, materials or filament-hub. A filament kept in two extensions is listed once for each, and each has a price of its own. */
+            source: string;
+            /** @description Set where the extension lists spools and no filaments: the spool the id names. */
+            spool_id?: string;
         };
         Filaments: {
-            /** @description Whether the spool extension could be asked. false means prices are written by name. */
+            /** @description Whether any extension that keeps spools could be asked. false means prices are written by name. */
             available: boolean;
-            /** @description The extension the filaments are kept in, such as spool-sync or materials. Empty when none. */
+            /** @description The first of sources, for a caller written when one extension was asked. Empty when none. */
             source: string;
-            /** @description The filaments it has stock of. */
+            /** @description Every extension that answered, such as spool-sync, materials and filament-hub, in the order a print's filament is asked of them. */
+            sources: string[];
+            /** @description The filaments they have stock of, each with the extension that keeps it. */
             filaments: components["schemas"]["HeldFilament"][];
         };
         Stamped: {

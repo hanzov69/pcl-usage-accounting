@@ -837,6 +837,155 @@ func TestAPriceIsWrittenForAFilamentTheSpoolExtensionHolds(t *testing.T) {
 	})
 }
 
+// stocked is an extension that keeps spools, under the name given.
+type stocked struct {
+	source string
+	holds  []spools.Filament
+}
+
+func (s stocked) Source() string { return s.source }
+
+func (s stocked) Filaments(context.Context) ([]spools.Filament, bool) { return s.holds, true }
+
+// TestEveryExtensionThatKeepsSpoolsIsListedAndPricedOnItsOwn: three are
+// installed and each holds the same filament under the same id. All three
+// are offered, each price is kept beside the others, and a line is priced
+// by the price of the extension its filament is said to be kept in.
+func TestEveryExtensionThatKeepsSpoolsIsListedAndPricedOnItsOwn(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		_, store := served(t, db, nil)
+
+		same := spools.Filament{UUID: "same", Brand: "Prusament", Name: "Galaxy Black", Type: "PLA", ColorRGBA: "#101014"}
+		spool := same
+		spool.UUID, spool.SpoolID = "7", "7"
+
+		h := routes.New(store, fleet{}, nil, func() follow.Settings { return follow.Settings{Currency: "EUR"} }, nil, nil,
+			slog.New(slog.NewTextHandler(io.Discard, nil))).WithFilaments(
+			stocked{source: "spool-sync", holds: []spools.Filament{same}},
+			held{}, // one that is not installed is passed over
+			stocked{source: "materials", holds: []spools.Filament{same}},
+			stocked{source: "filament-hub", holds: []spools.Filament{same, spool}},
+		)
+		h.PrincipalFrom(principal)
+
+		var listing struct {
+			Available bool     `json:"available"`
+			Source    string   `json:"source"`
+			Sources   []string `json:"sources"`
+			Filaments []struct {
+				UUID    string `json:"uuid"`
+				Source  string `json:"source"`
+				SpoolID string `json:"spool_id"`
+			} `json:"filaments"`
+		}
+
+		call(t, h, http.MethodGet, "/filaments", "", &listing)
+
+		if !listing.Available || listing.Source != "spool-sync" ||
+			!slices.Equal(listing.Sources, []string{"spool-sync", "materials", "filament-hub"}) || len(listing.Filaments) != 4 {
+			t.Fatalf("the filaments read %+v", listing)
+		}
+
+		for i, want := range []string{"spool-sync", "materials", "filament-hub", "filament-hub"} {
+			if listing.Filaments[i].Source != want {
+				t.Errorf("filament %d is kept in %q, want %q", i, listing.Filaments[i].Source, want)
+			}
+		}
+
+		if listing.Filaments[3].SpoolID != "7" || listing.Filaments[0].SpoolID != "" {
+			t.Errorf("the spools read %+v", listing.Filaments)
+		}
+
+		// One price for the filament in each, and no price retires another.
+		ids := map[string]int64{}
+
+		for source, micros := range map[string]string{"spool-sync": "31000000", "materials": "32000000", "filament-hub": "33000000"} {
+			var rule struct {
+				ID             int64  `json:"id"`
+				FilamentSource string `json:"filament_source"`
+			}
+
+			rec := call(t, h, http.MethodPost, "/prices",
+				`{"material_uuid":"same","brand":"Prusament","name":"Galaxy Black","type":"PLA","filament_source":"`+source+
+					`","micros_per_kg":`+micros+`}`, &rule)
+			if rec.Code != http.StatusCreated || rule.FilamentSource != source {
+				t.Fatalf("the price for %s answered %d, %+v", source, rec.Code, rule)
+			}
+
+			ids[source] = rule.ID
+		}
+
+		var book struct {
+			Rules []struct {
+				MaterialUUID   string `json:"material_uuid"`
+				FilamentSource string `json:"filament_source"`
+			} `json:"rules"`
+		}
+
+		call(t, h, http.MethodGet, "/prices", "", &book)
+
+		kept := map[string]bool{}
+
+		for _, r := range book.Rules {
+			if r.MaterialUUID == "same" {
+				kept[r.FilamentSource] = true
+			}
+		}
+
+		if len(kept) != 3 {
+			t.Fatalf("the prices in force for the filament are kept in %v", kept)
+		}
+
+		// A person says which filament a line was, picking the price of
+		// one extension: the line takes that price, and says where.
+		var job struct {
+			Jobs []struct {
+				JobID string `json:"job_id"`
+				Lines []struct {
+					ID             int64  `json:"id"`
+					Material       string `json:"material"`
+					RuleID         int64  `json:"rule_id"`
+					FilamentSource string `json:"filament_source"`
+				} `json:"lines"`
+			} `json:"jobs"`
+		}
+
+		call(t, h, http.MethodGet, "/jobs", "", &job)
+
+		jobID, lineID := "", int64(0)
+
+		for _, j := range job.Jobs {
+			for _, l := range j.Lines {
+				if l.Material == "PLA" && lineID == 0 {
+					jobID, lineID = j.JobID, l.ID
+				}
+			}
+		}
+
+		if lineID == 0 {
+			t.Fatal("no PLA line to name")
+		}
+
+		for _, source := range []string{"materials", "filament-hub", "spool-sync"} {
+			rec := call(t, h, http.MethodPut, "/jobs/"+jobID+"/lines/"+strconv.FormatInt(lineID, 10)+"/material",
+				`{"material_uuid":"same","brand":"Prusament","name":"Galaxy Black","filament_source":"`+source+`"}`, nil)
+			if rec.Code >= http.StatusBadRequest {
+				t.Fatalf("naming the line for %s answered %d: %s", source, rec.Code, rec.Body)
+			}
+
+			call(t, h, http.MethodGet, "/jobs", "", &job)
+
+			for _, j := range job.Jobs {
+				for _, l := range j.Lines {
+					if l.ID == lineID && (l.RuleID != ids[source] || l.FilamentSource != source) {
+						t.Errorf("named for %s the line reads %+v, want rule %d", source, l, ids[source])
+					}
+				}
+			}
+		}
+	})
+}
+
 // TestAPriceCarriesANoteThatTellsOneFilamentFromAnother: two filaments of one
 // maker and product read the same by their names. The note is shown on the
 // rule and on the lines it priced, stays when the price changes, and changes

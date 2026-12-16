@@ -88,6 +88,7 @@
   /** A price being written: for a filament picked from the spool extension, or by name. */
   const NO_PRICE = {
     filament: '',
+    source: '',
     type: '',
     brand: '',
     name: '',
@@ -96,10 +97,13 @@
     perKg: '',
   };
   let price = $state({ ...NO_PRICE });
-  /** The filaments the spool extension holds, empty where it is not installed. */
+  /**
+   * The filaments the extensions that keep spools hold, each with the
+   * extension it is kept in. Empty where none is installed.
+   */
   let held = $state.raw<readonly HeldFilament[]>([]);
-  /** Where those filaments are kept, such as spool-sync. */
-  let heldIn = $state('');
+  /** The extensions that answered, such as spool-sync and materials. */
+  let heldIn = $state.raw<readonly string[]>([]);
 
   const currency = $derived(status?.currency ?? 'USD');
   /** Whether the person sees everybody's prints and may change them. */
@@ -192,7 +196,7 @@
       ]);
       rules = book.rules;
       held = kept.filaments;
-      heldIn = kept.source;
+      heldIn = kept.sources;
     } else {
       printers = (await ledger.printers()).printers;
     }
@@ -246,7 +250,7 @@
         // A filament picked from the spool extension is priced by its id,
         // and its names are kept only to show what it was called.
         material_uuid: price.filament,
-        filament_source: price.filament === '' ? '' : heldIn,
+        filament_source: price.filament === '' ? '' : price.source,
         type: price.type,
         brand: price.brand,
         name: price.name,
@@ -361,9 +365,15 @@
   const productOf = (line: Line): string => {
     const same = (a: string | undefined, b: string | undefined): boolean =>
       (a ?? '').toLowerCase() === (b ?? '').toLowerCase();
+    // The same id kept in two extensions is two filaments, so where both
+    // the rule and the line say where theirs is kept, that has to agree.
+    const kept = (rule: Rule): boolean =>
+      (rule.filament_source ?? '') === '' ||
+      (line.filament_source ?? '') === '' ||
+      same(rule.filament_source, line.filament_source);
     const found = (rules ?? []).find((rule) =>
       (rule.material_uuid ?? '') !== ''
-        ? same(rule.material_uuid, line.material_uuid)
+        ? same(rule.material_uuid, line.material_uuid) && kept(rule)
         : named(rule) &&
           same(rule.brand, line.brand) &&
           same(rule.name, line.name) &&
@@ -379,6 +389,7 @@
     return write(() =>
       ledger.setMaterial(job.job_id, line.id, {
         material_uuid: rule?.material_uuid ?? '',
+        filament_source: rule?.filament_source ?? '',
         brand: rule?.brand ?? '',
         name: rule?.name ?? '',
         color: rule?.color ?? '',
@@ -386,12 +397,19 @@
     );
   };
 
-  /** Fills the price being written from a filament of the spool extension, or clears it for writing by name. */
-  const pickFilament = (uuid: string): void => {
-    const filament = held.find((each) => each.uuid === uuid);
+  /** A held filament's value in the picker: its id is only its own within one extension. */
+  const heldKey = (source: string, uuid: string): string =>
+    `${source}\n${uuid}`.toLowerCase();
+
+  /** Fills the price being written from a filament of a spool extension, or clears it for writing by name. */
+  const pickFilament = (key: string): void => {
+    const filament = held.find(
+      (each) => heldKey(each.source, each.uuid) === key,
+    );
     price = filament
       ? {
           filament: filament.uuid,
+          source: filament.source,
           type: filament.type,
           brand: filament.brand,
           name: filament.name,
@@ -413,7 +431,12 @@
         !(rules ?? []).some(
           (rule) =>
             (rule.material_uuid ?? '').toLowerCase() ===
-            filament.uuid.toLowerCase(),
+              filament.uuid.toLowerCase() &&
+            // A rule written before the source was kept prices the id
+            // wherever it is kept.
+            ((rule.filament_source ?? '') === '' ||
+              (rule.filament_source ?? '').toLowerCase() ===
+                filament.source.toLowerCase()),
         ),
     ),
   );
@@ -458,19 +481,11 @@
     if (fault === undefined) editing = undefined;
   };
 
-  const heldItems = $derived([
-    { value: BY_NAME, label: t('usage-accounting.prices.byName'), color: '' },
-    ...unpriced.map((filament) => ({
-      value: filament.uuid,
-      label: filamentLabel(filament),
-      color: filament.color,
-    })),
-  ]);
-
   /** The extensions that keep spools, by how a rule and a line name them. */
   const HELD: Readonly<Record<string, string>> = {
     'spool-sync': 'usage-accounting.held.spool-sync',
     materials: 'usage-accounting.held.materials',
+    'filament-hub': 'usage-accounting.held.filament-hub',
   };
 
   /** The name of the extension a filament is kept in, as a person reads it. */
@@ -479,6 +494,47 @@
 
     return key === undefined ? source : t(key);
   };
+
+  /** Extensions that list spools and no filaments: a price linked there is for one spool. */
+  const BY_SPOOL: readonly string[] = ['filament-hub'];
+
+  /** Where a price's filament is kept, and which spool where the price is for one. */
+  const keptIn = (rule: Rule): string => {
+    const source = rule.filament_source ?? '';
+    const name = heldName(source);
+
+    return BY_SPOOL.includes(source)
+      ? `${name} · ${t('usage-accounting.held.spool', { id: rule.material_uuid ?? '' })}`
+      : name;
+  };
+
+  /**
+   * A held filament as the picker reads: its names, the spool where the
+   * extension lists spools, and where it is kept once more than one
+   * extension answers, since the same filament may be kept in each.
+   */
+  const heldLabel = (filament: HeldFilament): string => {
+    const spool =
+      (filament.spool_id ?? '') === ''
+        ? ''
+        : t('usage-accounting.held.spool', { id: filament.spool_id ?? '' });
+    const label = [filamentLabel(filament), spool]
+      .filter((part) => part)
+      .join(' · ');
+
+    return heldIn.length > 1
+      ? `${label} (${heldName(filament.source)})`
+      : label;
+  };
+
+  const heldItems = $derived([
+    { value: BY_NAME, label: t('usage-accounting.prices.byName'), color: '' },
+    ...unpriced.map((filament) => ({
+      value: heldKey(filament.source, filament.uuid),
+      label: heldLabel(filament),
+      color: filament.color,
+    })),
+  ]);
 
   const sourceOf = (job: Job): string =>
     t(`usage-accounting.source.${job.lines[0]?.source ?? 'none'}`);
@@ -1020,7 +1076,9 @@
         >
           {#if unpriced.length > 0}
             <Select
-              value={price.filament === '' ? BY_NAME : price.filament}
+              value={price.filament === ''
+                ? BY_NAME
+                : heldKey(price.source, price.filament)}
               onValueChange={(next: string) =>
                 pickFilament(next === BY_NAME ? '' : next)}
               items={heldItems}
@@ -1156,9 +1214,7 @@
                       {/if}
                       {ruleLabel(rule)}
                       {#if rule.filament_source}
-                        <Badge variant="secondary"
-                          >{heldName(rule.filament_source)}</Badge
-                        >
+                        <Badge variant="secondary">{keptIn(rule)}</Badge>
                       {/if}
                       {#if editing?.id === rule.id}
                         {@const typing = editing}

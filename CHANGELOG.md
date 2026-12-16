@@ -32,8 +32,17 @@ extension whose call is not approved is treated as not installed.
   color, id and spool, with `spool_source` `materials`. The weight is still what this extension
   measured, and `source` says so. A line is then priced by a price written for that filament.
 - `GET /filaments` lists what Materials has in stock, with `source` `materials`, so the Prices
-  view offers them to pick from, and a price written for one is linked to it by id. On a server
-  with Spool-Sync, Spool-Sync is the one listed.
+  view offers them to pick from, and a price written for one is linked to it by id.
+- **Several extensions that keep spools, side by side.** A farm trying or moving between
+  Spool-Sync, Materials and Filament hub may hold the same filament in each. `GET /filaments`
+  now lists what every installed one has in stock, each filament with its `source`, and
+  answers the extensions that were asked as `sources`. The Prices view offers them all and
+  says beside each where it is kept.
+- A price linked to a filament is that extension's price for it. A price for the same id kept
+  in another extension sits beside it and replaces nothing, and a print's line is priced by the
+  price of the extension that named it. A line now says which that is as `filament_source`,
+  and `PUT /jobs/{id}/lines/{line}/material` takes it. A price written before this, with no
+  `filament_source`, still prices its id wherever it is kept.
 - A price linked to a filament now says on the Prices view which extension keeps it.
 - Materials keeps no history of a tool. A spool changed during a print names the print by the
   spool it ended on.
@@ -51,8 +60,10 @@ extension whose call is not approved is treated as not installed.
 - Filament hub says which tool a spool was on only for a printer with trays. For any other, a
   booking is matched to a print's line by the length it counted, and where that is not clear
   the line is left as it was: none is guessed at.
-- Filament hub passes no id of the filament and no price, so its spools are not offered on the
-  Prices view. Write a price by maker, product and color.
+- Filament hub lists Spoolman's spools and passes no id of the filament a spool is of. Its
+  spools are offered on the Prices view one by one, and a price linked to one is for that
+  spool, by Spoolman's id of it. A price written by maker, product and color covers every
+  spool of a filament.
 - **Electricity, with Connect Power Control.** Where that extension meters a printer's plug, a
   print carries the electricity it used and what that cost. `GET /jobs` and `GET /jobs/{id}`
   answer it as `energy` (`wh`, `metered_s`, `cost_micros`, `currency`, `counted`, `source`) and
