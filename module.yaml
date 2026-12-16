@@ -84,12 +84,18 @@ permissions:
 # is on which tool and what a print took off it, and this module copies that
 # onto the print and prices it by the spool's filament. Without it a print is
 # entered from what this module measures itself.
+#
+# Prusa's Print queue, when it is installed. A print the queue starts by
+# itself is the queue's in the audit trail. The queue keeps who put the file
+# on it, and this module reads that for a print no person is named for.
 suggest:
   com.github.aux.hanzov69.pcl-access-groups: "Puts people in groups, so usage and cost can be reported per group"
   com.github.aux.spool-sync.connect-plugin: "Says which spool a print used, so its cost follows the spool's filament"
+  com.github.aux.prusa3d.simple-queue: "Says who queued a file, so a print the queue starts is attributed to that person"
 calls:
   - com.github.aux.hanzov69.pcl-access-groups
   - com.github.aux.spool-sync.connect-plugin
+  - com.github.aux.prusa3d.simple-queue
 
 # Ask whether the person calling may operate this kind of module, which is
 # how an administrator of the ledger is told from a person who sees only

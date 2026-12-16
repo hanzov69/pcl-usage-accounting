@@ -48,7 +48,8 @@ Usage Accounting finds it by itself. There is nothing to configure here.
 | --- | --- |
 | [Spool-Sync](https://github.com/Spool-Sync/connect-plugin) | Usage per spool, the filament's brand, product line and color on every print, and prices linked to your inventory. See above. |
 | [Access & Groups](https://github.com/hanzov69/pcl-access-groups) | Reports by group, such as a class, a team or a department: each print counts under the group its person was in when it ended. It also lists people who sign in through an identity provider, and gives ordinary users the access they need to open the page and see their own costs. |
-| A queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
+| [Print queue](https://github.com/prusa3d/prusa-connect) (Prusa's own) | A print the queue starts by itself goes to whoever put the file on the queue, and not to the queue. Nothing to set up. |
+| Another queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
 | [PCL-U1-Driver](https://github.com/hanzov69/PCL-U1-Driver) 0.1.9 or later | Per-head measurement on a Snapmaker U1. |
 
 Each of these is optional and is found when installed. None needs a setting here.
@@ -204,7 +205,11 @@ prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.3 -config 
 - Changing where spools are kept never rewrites the ledger. A print keeps the figures, the names
   and the price it was entered with.
 - A print started by another extension, such as a queue, is attributed to that extension unless
-  it tells this one who the print is for (see below). It can be reassigned by hand afterwards.
+  it tells this one who the print is for (see below). Prusa's own Print queue is asked instead,
+  and needs to tell nothing. A print can be reassigned by hand afterwards.
+- The Print queue keeps its ended prints by count, ten for each printer unless changed. This
+  extension reads who queued a print as the print ends, so that is only a limit for a print
+  that ended while this extension was not running.
 - A printer that measures nothing, such as one that reports neither odometers nor a print total,
   has its prints entered from the slicer's estimate. That works only for a file the server sent
   to the printer. A file already on the printer, or put there some other way, is entered with
@@ -278,6 +283,8 @@ names a server. After a change to `openapi.json`, run `make client` and commit w
 | `internal/follow` | reads the event stream and writes the ledger |
 | `internal/spools` | asks the Spool-Sync extension what a print used and which filaments it holds |
 | `internal/groups` | asks the Access & Groups extension which group a person is in |
+| `internal/queue` | asks Prusa's Print queue who queued a print it started |
+| `internal/partner` | how another extension is asked, and how its absence is read |
 | `internal/routes` | the HTTP routes and every error code |
 | `migrations/` | the schema, per engine |
 | `ui/` | the page; `client/` the typed client generated from `openapi.json` |

@@ -75,6 +75,7 @@
 
   "usage-accounting.prints.running": "In progress",
   "usage-accounting.prints.asReported": "As reported",
+  "usage-accounting.prints.queued": "Queued in Print queue",
   "usage-accounting.prints.filamentOf": "Filament of {file}",
   "usage-accounting.prints.assign": "Assign to",
   "usage-accounting.prints.assignOf": "Assign {file} to a person",

@@ -33,6 +33,38 @@ func IsPerson(subject string) bool {
 	return len(subject) > len(personPrefix) && subject[:len(personPrefix)] == personPrefix
 }
 
+// maxLabel is the longest id the host gives a person.
+const maxLabel = 63
+
+// IsNamedPerson says the subject is a person as the host names one: user:
+// and then a DNS-1123 label, which is lower-case letters, digits and
+// hyphens, beginning and ending with a letter or a digit, 63 characters at
+// most. It is what another party's word for a person is held to before the
+// ledger keeps it.
+func IsNamedPerson(subject string) bool {
+	if !IsPerson(subject) {
+		return false
+	}
+
+	id := subject[len(personPrefix):]
+	if len(id) > maxLabel {
+		return false
+	}
+
+	for i := range len(id) {
+		c := id[i]
+
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case c == '-' && i > 0 && i < len(id)-1:
+		default:
+			return false
+		}
+	}
+
+	return true
+}
+
 // Attribute answers who a print belongs to. A person the audit trail names
 // comes first. Then the person another extension claimed the print for, which
 // is how a print a queue started reaches whoever queued it. Then whatever

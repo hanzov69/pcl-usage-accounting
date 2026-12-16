@@ -79,6 +79,7 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/follow"
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
+	"github.com/hanzov69/pcl-usage-accounting/internal/queue"
 	"github.com/hanzov69/pcl-usage-accounting/internal/routes"
 	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
 )
@@ -274,6 +275,15 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					}
 				})
 
+				// Prusa's Print queue, asked the same way, for who queued a
+				// print that the audit trail names no person for.
+				queueOf := queue.New(routesapi.NewClient(conn), func(ctx context.Context, what, why string) {
+					if _, already := said.LoadOrStore("queue: "+why, true); !already {
+						log.InfoContext(ctx, "the queue extension did not answer, so a print it started is attributed without it",
+							"route", what, "why", why)
+					}
+				})
+
 				follower := follow.NewWithSpools(deviceapi.NewClient(conn),
 					func(ctx context.Context, p busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
 						return busapi.Subscribe(ctx, conn, p, onWindow)
@@ -287,6 +297,7 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 							log.DebugContext(ctx, "the print was not announced", "job", r.JobID, "error", emitErr)
 						}
 					}, log)
+				follower.WithQueue(queueOf)
 
 				opened.swap(db,
 					routes.New(store, follower, accessapi.NewClient(conn), settings, groupOf, accessapi.NewClient(conn), log).

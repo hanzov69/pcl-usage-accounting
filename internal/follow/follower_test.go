@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -782,6 +783,176 @@ func TestWorkForLaterIsDoneAfterItsWaitAndNeverPilesUp(t *testing.T) {
 	if len(held) != 1 {
 		t.Error("nothing more is taken after the waiting work was done")
 	}
+}
+
+// lined is the queue extension: who queued each print it holds, by the
+// print's id or its command, and what it was asked.
+type lined struct {
+	byJob     map[string]string
+	byCommand map[string]string
+	asked     []string
+}
+
+func (l *lined) QueuedBy(_ context.Context, deviceID, jobID, commandID string) (string, bool, bool) {
+	l.asked = append(l.asked, deviceID+"/"+jobID+"/"+commandID)
+
+	if who, ok := l.byJob[jobID]; ok {
+		return who, who != "", true
+	}
+
+	who, ok := l.byCommand[commandID]
+
+	return who, ok && who != "", true
+}
+
+func TestAPrintTheQueueStartedBelongsToWhoeverQueuedIt(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+
+		devices := &fleet{devices: map[string]deviceapi.Device{}}
+		for _, id := range []string{"p1", "p2", "p3", "p4", "p5"} {
+			devices.devices[id] = printer(id, func(map[string]json.RawMessage) {})
+		}
+
+		// p4 has a default owner, who a queued print is not given to.
+		if err := store.SetPrinterDefault(ctx, "p4", "user:lab", "user:admin"); err != nil {
+			t.Fatal(err)
+		}
+
+		// The queue claimed print j3 for cy, as a queue that calls this
+		// module would.
+		if err := store.PutClaim(ctx, ledger.ClaimJob, "j3", "user:cy", "sink:simple-queue"); err != nil {
+			t.Fatal(err)
+		}
+
+		queued := &lined{
+			// The queue knows a print by its command when it starts, and by
+			// its id by the time it ends.
+			byCommand: map[string]string{"c1": "user:ana", "c3": "user:zed", "c4": "user:dee"},
+			byJob:     map[string]string{"j1": "user:ana", "j3": "user:zed", "j4": "user:dee", "j2": "user:eve"},
+		}
+
+		by := func(kind, id, command string) json.RawMessage {
+			return envelope(event.TypeDeviceCommandAuthorized, "x", event.CommandAuthorized{CommandID: command, AuthType: kind, AuthID: id})
+		}
+		started := func(device, job, command string) json.RawMessage {
+			return envelope(event.TypeDeviceJobStarted, device, event.JobStarted{JobID: job, CommandID: command, Started: begun})
+		}
+		settled := func(device, job string) json.RawMessage {
+			return envelope(event.TypeDeviceJobSettled, device, event.JobSettled{
+				JobID: job, Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+			})
+		}
+
+		// What the ledger says of each print while it is on the bed.
+		open := map[string]ledger.Job{}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		windows := []busapi.Window{
+			{Events: []json.RawMessage{
+				// j1: the queue started it for ana.
+				by("sink", "simple-queue", "c1"), started("p1", "j1", "c1"),
+				// j2: bo started it by hand, and the queue is not asked.
+				by("user", "bo", "c2"), started("p2", "j2", "c2"),
+				// j3: the queue started it, and claimed it for cy too.
+				by("sink", "simple-queue", "c3"), started("p3", "j3", "c3"),
+				// j4: the queue started it, on a printer with a default owner.
+				by("sink", "simple-queue", "c4"), started("p4", "j4", "c4"),
+				// j5: started at the printer's screen. The queue holds nothing for it.
+				started("p5", "j5", ""),
+			}},
+			{Events: []json.RawMessage{settled("p1", "j1"), settled("p2", "j2"), settled("p3", "j3"), settled("p4", "j4"), settled("p5", "j5")}},
+		}
+
+		follower := follow.New(devices,
+			func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+				defer cancel()
+
+				for i, w := range windows {
+					if windowErr := onWindow(w); windowErr != nil {
+						t.Errorf("a window was refused: %v", windowErr)
+					}
+
+					if i == 0 {
+						for _, id := range []string{"j1", "j2", "j3", "j4", "j5"} {
+							open[id], _ = store.Job(ctx, id)
+						}
+					}
+				}
+
+				return nil
+			},
+			store, func() follow.Settings { return follow.Settings{Currency: "USD", Policy: charge.PolicyChargeUser} },
+			nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).WithQueue(queued)
+
+		var again []func(context.Context)
+
+		follower.SetLater(func(_ context.Context, _ time.Duration, work func(context.Context)) { again = append(again, work) })
+		follower.Run(runCtx)
+
+		// A print the queue could not name at once is asked for once more.
+		// By then it has ended here, and its end stands.
+		for _, work := range again {
+			work(ctx)
+		}
+
+		// On the bed already, the card says whose it is.
+		if j := open["j1"]; j.Subject != "user:ana" || j.Attribution != charge.SourceExtension || j.NamedBy != "print-queue" {
+			t.Errorf("on the bed, j1 reads %q, %s, %q", j.Subject, j.Attribution, j.NamedBy)
+		}
+
+		for id, want := range map[string]struct {
+			subject string
+			source  charge.Source
+			namedBy string
+		}{
+			"j1": {"user:ana", charge.SourceExtension, "print-queue"},
+			"j2": {"user:bo", charge.SourceAudit, ""},
+			// The claim was made for this print on purpose, and wins.
+			"j3": {"user:cy", charge.SourceExtension, "sink:simple-queue"},
+			// Who queued it comes before the printer's default owner.
+			"j4": {"user:dee", charge.SourceExtension, "print-queue"},
+			"j5": {"", charge.SourceNone, ""},
+		} {
+			job, err := store.Job(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if job.Subject != want.subject || job.Attribution != want.source || job.NamedBy != want.namedBy {
+				t.Errorf("%s reads %q, %s, named by %q, want %q, %s, %q",
+					id, job.Subject, job.Attribution, job.NamedBy, want.subject, want.source, want.namedBy)
+			}
+		}
+
+		// Only j5, which the queue does not hold, was left to be asked again.
+		if len(again) != 1 {
+			t.Errorf("%d prints were left to be asked for again, want one", len(again))
+		}
+
+		// A print a person started is never asked of the queue.
+		for _, asked := range queued.asked {
+			if strings.HasPrefix(asked, "p2/") {
+				t.Errorf("the queue was asked for a print a person started: %v", queued.asked)
+			}
+		}
+
+		// Whoever the queue named is listed among the people from then on.
+		people, err := store.People(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		seen := map[string]bool{}
+		for _, p := range people {
+			seen[p.Subject] = true
+		}
+
+		if !seen["user:ana"] || !seen["user:dee"] || seen["user:zed"] {
+			t.Errorf("the people read %v", seen)
+		}
+	})
 }
 
 // flaky is a device door whose every second listing fails. The follower

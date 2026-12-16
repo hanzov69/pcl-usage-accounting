@@ -474,6 +474,8 @@ export interface components {
              * @enum {string}
              */
             attribution: "audit" | "extension" | "printer_default" | "manual" | "none";
+            /** @description Which extension named the person, for a print whose attribution is extension: the principal of the one that claimed the print, or print-queue where the Print queue's record of who queued the file was read. Absent otherwise. */
+            named_by?: string;
             /**
              * @description Whether its cost counts against the person or the farm's overhead.
              * @enum {string}

@@ -7,6 +7,24 @@ Write the entry in the same change as the code. One bullet per behaviour a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
+## Unreleased
+
+Works with more of the marketplace. Every extension named here is optional: with none of them
+installed nothing changes. Upgrading asks for one new approval for each, the call to it.
+
+### Added
+
+- **Whoever queued it, with Prusa's Print queue.** A print the queue starts by itself was
+  attributed to the queue, or to the printer's default owner. It now goes to the person who put
+  the file on the queue, or who pressed start on it there, read from the queue's own record.
+  The printer's card says so while the print runs. A person the audit trail names still comes
+  first, then a claim made with `PUT /claims`, then the queue, then the default owner.
+- `GET /jobs` and `GET /jobs/{id}` answer `named_by` for a print whose `attribution` is
+  `extension`: `print-queue`, or the principal of the extension that claimed it. The Prints view
+  says "Queued in Print queue" under the person.
+- This works without the manager role that reading the audit trail needs: where no person is
+  named for a print, the queue is asked whether it holds it.
+
 ## 0.1.3 - 2026-12-15
 
 The first release on the marketplace's stable channel. Nothing an operator sees changes from

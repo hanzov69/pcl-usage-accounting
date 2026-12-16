@@ -94,8 +94,11 @@ type Settlement struct {
 	TimePrintingS *int64
 	Subject       string
 	Attribution   charge.Source
-	ChargeTo      charge.Target
-	Review        charge.Review
+	// NamedBy is which extension named Subject, for an Attribution of
+	// charge.SourceExtension, else empty.
+	NamedBy  string
+	ChargeTo charge.Target
+	Review   charge.Review
 	// GroupID and GroupName are the group the person was in when the print
 	// ended, zero and empty for none.
 	GroupID   int64
@@ -162,10 +165,11 @@ func (s *Store) SettleJob(ctx context.Context, j Settlement) (bool, error) {
 
 	_, err = tx.ExecContext(ctx, `
 		UPDATE jobs SET ended_at = $2, outcome = $3, progress = $4, time_printing_s = $5,
-			subject = $6, attribution = $7, charge_to = $8, review = $9, group_id = $10, group_name = $11
+			subject = $6, attribution = $7, charge_to = $8, review = $9, group_id = $10, group_name = $11,
+			named_by = $12
 		WHERE job_id = $1`,
 		j.JobID, at(j.Ended), j.Outcome, j.Progress, j.TimePrintingS,
-		j.Subject, string(j.Attribution), string(j.ChargeTo), string(j.Review), j.GroupID, j.GroupName)
+		j.Subject, string(j.Attribution), string(j.ChargeTo), string(j.Review), j.GroupID, j.GroupName, j.NamedBy)
 	if err != nil {
 		return false, fmt.Errorf("settle print %s: %w", j.JobID, err)
 	}
@@ -212,15 +216,34 @@ func (s *Store) SetOpenOwner(ctx context.Context, jobID, subject string, source 
 	return nil
 }
 
+// SetOpenOwnerNamed records, for a print on the bed, the person another
+// extension named and which extension that was. A print that has ended is
+// left as it is, and so is one the audit trail already named a person for.
+func (s *Store) SetOpenOwnerNamed(ctx context.Context, jobID, subject, namedBy string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE jobs SET subject = $2, attribution = 'extension', named_by = $3
+		WHERE job_id = $1 AND ended_at IS NULL AND NOT (attribution = 'audit' AND subject LIKE 'user:%')`,
+		jobID, subject, namedBy)
+	if err != nil {
+		return fmt.Errorf("record who print %s was queued by: %w", jobID, err)
+	}
+
+	return nil
+}
+
 // SetOpenOwnerByCommand does the same for the print on the bed that a
-// command started, for an authorization read after the print began.
+// command started, for an authorization read after the print began. A
+// program the authorization names does not take the print from the person
+// an extension already named for it: that program is the extension.
 func (s *Store) SetOpenOwnerByCommand(ctx context.Context, commandID, subject string) error {
 	if commandID == "" {
 		return nil
 	}
 
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE jobs SET subject = $2, attribution = 'audit' WHERE command_id = $1 AND ended_at IS NULL`,
+		`UPDATE jobs SET subject = $2, attribution = 'audit', named_by = ''
+		WHERE command_id = $1 AND ended_at IS NULL
+			AND NOT (attribution = 'extension' AND subject LIKE 'user:%' AND $2 NOT LIKE 'user:%')`,
 		commandID, subject)
 	if err != nil {
 		return fmt.Errorf("record who started the print of command %s: %w", commandID, err)

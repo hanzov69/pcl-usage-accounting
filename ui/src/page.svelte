@@ -750,6 +750,11 @@
                         {job.group_name}
                       </div>
                     {/if}
+                    {#if job.named_by === 'print-queue'}
+                      <div class="text-xs text-muted-foreground">
+                        {t('usage-accounting.prints.queued')}
+                      </div>
+                    {/if}
                   </TableCell>
                   <TableCell>
                     {#each job.lines as line (line.id)}

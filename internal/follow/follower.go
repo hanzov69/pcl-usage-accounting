@@ -27,6 +27,7 @@ import (
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
+	"github.com/hanzov69/pcl-usage-accounting/internal/queue"
 	"github.com/hanzov69/pcl-usage-accounting/internal/spools"
 	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
 )
@@ -69,6 +70,16 @@ type Files interface {
 type Spools interface {
 	Usage(ctx context.Context, print spools.Print) ([]spools.Use, bool)
 }
+
+// Queue asks the extension that queues prints who a print it started was
+// queued by, as queue.Client does.
+type Queue interface {
+	QueuedBy(ctx context.Context, deviceID, jobID, commandID string) (subject string, found, asked bool)
+}
+
+// queueAgain is how long after a print starts the queue is asked a second
+// time who queued it, where it could not say at once.
+const queueAgain = 5 * time.Second
 
 // counting is a spool extension that counts a print by itself a moment after
 // the print ends. An empty answer of such a one is asked for once more.
@@ -126,6 +137,8 @@ type Follower struct {
 	// spools are the extensions that keep spools, the most trusted first.
 	// What one says of a tool is not asked of the next.
 	spools []Spools
+	// queue is the extension that queues prints, nil for none.
+	queue Queue
 	// pause waits between the two questions put to the spool extension.
 	pause func(context.Context)
 	// later does work after a wait, off the event stream: what another
@@ -634,7 +647,40 @@ func (f *Follower) owner(ctx context.Context, deviceID string, data event.JobSta
 
 	subject, source := charge.Attribute(audit, "", fallback)
 
-	return f.store.SetOpenOwner(ctx, data.JobID, subject, source)
+	if err = f.store.SetOpenOwner(ctx, data.JobID, subject, source); err != nil {
+		return err
+	}
+
+	// A print no person is named for may be one the queue started for
+	// somebody. The queue knows the command before it knows the print, so
+	// this is the moment it can be asked by either. The print's end asks
+	// again and decides.
+	if charge.IsPerson(audit) {
+		return nil
+	}
+
+	if queued := f.queuedBy(ctx, deviceID, data.JobID, data.CommandID); queued != "" {
+		return f.store.SetOpenOwnerNamed(ctx, data.JobID, queued, queue.Source)
+	}
+
+	// The queue hears of the print's start when this module does, and may
+	// not have written it on its entry yet. It is asked once more shortly,
+	// off the stream, so the printer's card says whose the print is while
+	// it runs. A print that has ended by then is left to its end.
+	if f.queue != nil {
+		f.After(ctx, queueAgain, func(ctx context.Context) {
+			queued := f.queuedBy(ctx, deviceID, data.JobID, data.CommandID)
+			if queued == "" {
+				return
+			}
+
+			if err := f.store.SetOpenOwnerNamed(ctx, data.JobID, queued, queue.Source); err != nil {
+				f.log.WarnContext(ctx, "who queued a print could not be kept", "job", data.JobID, "error", err)
+			}
+		})
+	}
+
+	return nil
 }
 
 // meter counts what each tool of a printing machine fed since its last
@@ -845,6 +891,21 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 		return err
 	}
 
+	// Who named the person, where an extension did: whoever claimed the
+	// print, which is whoever started it, or the queue's own record. A
+	// claim comes first: it was made for this print on purpose.
+	namedBy := ""
+
+	switch {
+	case charge.IsPerson(audit):
+	case claimed != "":
+		namedBy = audit
+	default:
+		if claimed = f.queuedBy(ctx, deviceID, data.JobID, commandID); claimed != "" {
+			namedBy = queue.Source
+		}
+	}
+
 	subject, source := charge.Attribute(audit, claimed, fallback)
 	target, review := charge.Decide(settings.Policy, finished)
 
@@ -866,7 +927,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 			Path: data.Path, DisplayName: data.DisplayName, Started: data.Started,
 		},
 		Ended: data.Ended, Outcome: data.Outcome, Progress: data.Progress, TimePrintingS: printing,
-		Subject: subject, Attribution: source, ChargeTo: target, Review: review,
+		Subject: subject, Attribution: source, NamedBy: namedBy, ChargeTo: target, Review: review,
 		GroupID: group.ID, GroupName: group.Name, Lines: lines,
 	})
 
@@ -909,6 +970,31 @@ func (f *Follower) AlsoSpools(more ...Spools) *Follower {
 	}
 
 	return f
+}
+
+// WithQueue gives the follower the extension that queues prints, which is
+// asked who queued a print that no person is named for. A nil one is no
+// extension. It is called before Run.
+func (f *Follower) WithQueue(queue Queue) *Follower {
+	f.queue = queue
+
+	return f
+}
+
+// queuedBy asks the queue who a print was queued by, and answers nobody
+// where there is no queue, it could not be asked, or it did not start the
+// print.
+func (f *Follower) queuedBy(ctx context.Context, deviceID, jobID, commandID string) string {
+	if f.queue == nil {
+		return ""
+	}
+
+	subject, found, _ := f.queue.QueuedBy(ctx, deviceID, jobID, commandID)
+	if !found {
+		return ""
+	}
+
+	return subject
 }
 
 // SetLater replaces how work is done after a wait, for a test that does it

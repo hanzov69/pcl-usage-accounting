@@ -433,12 +433,14 @@ type jobBody struct {
 	Subject       string     `json:"subject"`
 	GroupName     string     `json:"group_name,omitempty"`
 	Attribution   string     `json:"attribution"`
-	ChargeTo      string     `json:"charge_to"`
-	Review        string     `json:"review"`
-	Grams         float64    `json:"grams"`
-	CostMicros    int64      `json:"cost_micros"`
-	Unpriced      bool       `json:"unpriced"`
-	Lines         []lineBody `json:"lines"`
+	// NamedBy is which extension named the person, where one did.
+	NamedBy    string     `json:"named_by,omitempty"`
+	ChargeTo   string     `json:"charge_to"`
+	Review     string     `json:"review"`
+	Grams      float64    `json:"grams"`
+	CostMicros int64      `json:"cost_micros"`
+	Unpriced   bool       `json:"unpriced"`
+	Lines      []lineBody `json:"lines"`
 }
 
 func jobOf(j ledger.Job) jobBody {
@@ -447,6 +449,10 @@ func jobOf(j ledger.Job) jobBody {
 		Started: j.Started, Ended: j.Ended, Outcome: j.Outcome, Progress: j.Progress, TimePrintingS: j.TimePrintingS,
 		Subject: j.Subject, GroupName: j.GroupName, Attribution: string(j.Attribution), ChargeTo: string(j.ChargeTo), Review: string(j.Review),
 		Lines: make([]lineBody, 0, len(j.Lines)),
+	}
+
+	if j.Attribution == charge.SourceExtension {
+		out.NamedBy = j.NamedBy
 	}
 
 	for _, l := range j.Lines {
