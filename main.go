@@ -268,23 +268,12 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					log.WarnContext(ctx, "the group of a person could not be read", "subject", subject, "why", why)
 				})
 
-				// The spool extension, asked through the host. Where it is
-				// not installed every question answers "not there" and prints
-				// are entered from this module's own count.
-				// Each reason is said once: a server without the extension
-				// would otherwise say so at the end of every print.
+				// What each extension said for not answering, so it is said once.
 				var said sync.Map
 
-				spoolsOf := spools.New(routesapi.NewClient(conn), func(ctx context.Context, what, why string) {
-					if _, already := said.LoadOrStore(why, true); !already {
-						log.WarnContext(ctx, "the spool extension did not answer, so prints are entered from this module's own count",
-							"route", what, "why", why)
-					}
-				})
-
-				// The other extensions this module works with, each asked the
-				// same way and each as optional. A reason one gives for not
-				// answering is said once.
+				// Every extension this module works with is optional, so one
+				// that does not answer is no fault: the reason is said once,
+				// quietly, and not at the end of every print.
 				quiet := func(who, without string) func(ctx context.Context, what, why string) {
 					return func(ctx context.Context, what, why string) {
 						if _, already := said.LoadOrStore(who+": "+why, true); !already {
@@ -292,6 +281,12 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 						}
 					}
 				}
+
+				// The spool extension, Spool-Sync, counts what a print took
+				// off each spool. Where it is not installed prints are entered
+				// from this module's own count.
+				spoolsOf := spools.New(routesapi.NewClient(conn),
+					quiet("spool extension", "prints are entered from this module's own count"))
 
 				// Prusa's Materials names the filament on each tool and counts
 				// nothing, so it is asked after the spool extension and only
@@ -311,12 +306,8 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 					quiet("queue extension", "a print it started is attributed without it"))
 
 				// The power extension says what a print drew at the plug.
-				powerOf := energy.New(routesapi.NewClient(conn), func(ctx context.Context, what, why string) {
-					if _, already := said.LoadOrStore("power: "+why, true); !already {
-						log.InfoContext(ctx, "the power extension did not answer, so prints are entered without their electricity",
-							"route", what, "why", why)
-					}
-				})
+				powerOf := energy.New(routesapi.NewClient(conn),
+					quiet("power extension", "prints are entered without their electricity"))
 
 				follower := follow.NewWithSpools(deviceapi.NewClient(conn),
 					func(ctx context.Context, p busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
