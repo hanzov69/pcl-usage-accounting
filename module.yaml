@@ -59,6 +59,10 @@ options:
     type: string
     default: "charge_user"
     summary: Who pays for a print that failed or was cancelled. charge_user charges the person, overhead charges the farm, review charges the person and holds the print for an administrator.
+  - key: count_electricity
+    type: string
+    default: "matching"
+    summary: When the electricity a print used counts towards its cost. It is measured and priced by Connect Power Control, where that extension is installed. matching counts it where that extension's currency is the one written above, always counts it whatever currency it names, never shows the energy and counts no cost.
 
 # What the module does with nobody behind it. It follows every printer and
 # the event stream to meter what each print consumes, and reads the audit
@@ -84,12 +88,20 @@ permissions:
 # is on which tool and what a print took off it, and this module copies that
 # onto the print and prices it by the spool's filament. Without it a print is
 # entered from what this module measures itself.
+#
+# The power extension, Connect Power Control, when it is installed. It meters
+# the plug of each printer and says what a print drew and what that cost,
+# and this module copies both onto the print. Its figures usually arrive in
+# the event it publishes, and it is asked only for a print whose event did
+# not come. Without it a print has no electricity.
 suggest:
   com.github.aux.hanzov69.pcl-access-groups: "Puts people in groups, so usage and cost can be reported per group"
   com.github.aux.spool-sync.connect-plugin: "Says which spool a print used, so its cost follows the spool's filament"
+  com.github.aux.pixelplanet.connect-power-control: "Meters each printer's plug, so a print's electricity and its cost are on the print"
 calls:
   - com.github.aux.hanzov69.pcl-access-groups
   - com.github.aux.spool-sync.connect-plugin
+  - com.github.aux.pixelplanet.connect-power-control
 
 # Ask whether the person calling may operate this kind of module, which is
 # how an administrator of the ledger is told from a person who sees only

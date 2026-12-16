@@ -7,6 +7,31 @@ Write the entry in the same change as the code. One bullet per behaviour a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
+## Unreleased
+
+Works with more of the marketplace. Every extension named here is optional: with none of them
+installed nothing changes. Upgrading asks for one new approval for each, the call to it.
+
+### Added
+
+- **Electricity, with Connect Power Control.** Where that extension meters a printer's plug, a
+  print carries the electricity it used and what that cost. `GET /jobs` and `GET /jobs/{id}`
+  answer it as `energy` (`wh`, `metered_s`, `cost_micros`, `currency`, `counted`, `source`) and
+  add `total_cost_micros`, the filament and the electricity that counts. `GET /summary` adds
+  `metered_prints`, `energy_wh`, `energy_cost_micros` and `total_cost_micros` to each row, and
+  has no electricity in a summary by material. `GET /export` ends each row with `energy_wh`,
+  `energy_cost` and `energy_currency`, filled on the first row of a print. `cost_micros` is
+  still the filament alone, everywhere.
+- The page shows an Electricity figure beside Filament, an Electricity column in the summary,
+  and under each print's cost what its electricity added. The Cost figures are now the total.
+  A server where nothing is metered shows none of this.
+- The setting `count_electricity`: `matching` (the default) counts a print's electricity where
+  Connect Power Control prices in the currency of `currency`, `always` counts it whatever
+  currency it names, `never` shows the energy and counts no cost. The page says so when
+  electricity is left out because the two currencies differ.
+- A print the plug did not measure has no electricity, which is not the same as none used: it
+  is left out, never entered as zero.
+
 ## 0.1.3 - 2026-12-15
 
 The first release on the marketplace's stable channel. Nothing an operator sees changes from

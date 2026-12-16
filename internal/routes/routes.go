@@ -346,6 +346,7 @@ func (rt *Routes) scoped(w http.ResponseWriter, r *http.Request) (ledger.Filter,
 	}
 
 	f.Seen = seen
+	f.Energy = rt.settings().EnergyRule()
 
 	return f, true
 }
@@ -439,9 +440,27 @@ type jobBody struct {
 	CostMicros    int64      `json:"cost_micros"`
 	Unpriced      bool       `json:"unpriced"`
 	Lines         []lineBody `json:"lines"`
+	// Energy is the electricity the print used, absent where no extension
+	// measured it. TotalMicros is CostMicros and the electricity's cost
+	// where that counts.
+	Energy      *energyBody `json:"energy,omitempty"`
+	TotalMicros int64       `json:"total_cost_micros"`
 }
 
-func jobOf(j ledger.Job) jobBody {
+// energyBody is the electricity of one print.
+type energyBody struct {
+	Wh       float64 `json:"wh"`
+	MeteredS int64   `json:"metered_s"`
+	// CostMicros is the measuring extension's own figure, in Currency, and
+	// absent where it has no price. Counted says it is part of what the
+	// print cost: the operator's count_electricity decides.
+	CostMicros *int64 `json:"cost_micros,omitempty"`
+	Currency   string `json:"currency,omitempty"`
+	Counted    bool   `json:"counted"`
+	Source     string `json:"source"`
+}
+
+func jobOf(j ledger.Job, rule ledger.EnergyRule) jobBody {
 	out := jobBody{
 		JobID: j.JobID, DeviceID: j.DeviceID, DeviceName: j.DeviceName, DisplayName: j.DisplayName, Path: j.Path,
 		Started: j.Started, Ended: j.Ended, Outcome: j.Outcome, Progress: j.Progress, TimePrintingS: j.TimePrintingS,
@@ -459,6 +478,20 @@ func jobOf(j ledger.Job) jobBody {
 			Source: string(l.Source), Priced: l.Priced, RuleID: l.RuleID, MicrosPerGram: l.MicrosPerGram,
 			CostMicros: l.CostMicros, Currency: l.Currency, Note: l.Note,
 		})
+	}
+
+	out.TotalMicros = out.CostMicros
+
+	if e := j.Energy; e != nil {
+		out.Energy = &energyBody{Wh: e.Wh, MeteredS: e.MeteredS, Currency: e.Currency, Counted: rule.Counts(*e), Source: e.Source}
+
+		if e.Priced {
+			out.Energy.CostMicros = &e.CostMicros
+		}
+
+		if out.Energy.Counted {
+			out.TotalMicros += e.CostMicros
+		}
 	}
 
 	return out
@@ -564,6 +597,13 @@ func (rt *Routes) summary(w http.ResponseWriter, r *http.Request) {
 		UnpricedGrams float64 `json:"unpriced_grams"`
 		CostMicros    int64   `json:"cost_micros"`
 		UnknownUsage  int     `json:"unknown_usage"`
+		// The electricity of the group's prints: how many were measured,
+		// what they used, and the part of its cost that counts.
+		// TotalMicros is CostMicros and that.
+		Metered          int     `json:"metered_prints"`
+		EnergyWh         float64 `json:"energy_wh"`
+		EnergyCostMicros int64   `json:"energy_cost_micros"`
+		TotalMicros      int64   `json:"total_cost_micros"`
 	}
 
 	out := make([]rowBody, 0, len(rows))
@@ -571,6 +611,8 @@ func (rt *Routes) summary(w http.ResponseWriter, r *http.Request) {
 		out = append(out, rowBody{
 			Key: row.Key, Label: row.Label, Prints: row.Prints, Failed: row.Failed, Grams: row.Grams,
 			UnpricedGrams: row.UnpricedGrams, CostMicros: row.CostMicros, UnknownUsage: row.UnknownUsage,
+			Metered: row.Metered, EnergyWh: row.EnergyWh, EnergyCostMicros: row.EnergyCostMicros,
+			TotalMicros: row.CostMicros + row.EnergyCostMicros,
 		})
 	}
 
@@ -611,7 +653,7 @@ func (rt *Routes) jobs(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]jobBody, 0, len(jobs))
 	for _, j := range jobs {
-		out = append(out, jobOf(j))
+		out = append(out, jobOf(j, f.Energy))
 	}
 
 	answer(w, http.StatusOK, map[string]any{"total": total, "jobs": out})
@@ -676,7 +718,7 @@ func (rt *Routes) job(w http.ResponseWriter, r *http.Request) {
 		changes = append(changes, changeBody{At: h.At, By: h.By, Field: h.Field, Old: h.Old, New: h.New, Note: h.Note})
 	}
 
-	answer(w, http.StatusOK, map[string]any{"job": jobOf(j), "adjustments": changes})
+	answer(w, http.StatusOK, map[string]any{"job": jobOf(j, rt.settings().EnergyRule()), "adjustments": changes})
 }
 
 // shown says the caller may see the print a change names, and answers the
@@ -1040,7 +1082,7 @@ func (rt *Routes) setMaterial(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		answer(w, http.StatusOK, jobOf(j))
+		answer(w, http.StatusOK, jobOf(j, rt.settings().EnergyRule()))
 	}
 }
 
@@ -1574,11 +1616,12 @@ func (rt *Routes) export(w http.ResponseWriter, r *http.Request) {
 		_ = out.Write([]string{
 			"job_id", "ended", "printer", "file", "outcome", "person", "attribution", "charge_to", "review",
 			"tool", "material", "source", "mm", "grams", "price_per_kg", "cost", "currency", "brand", "product", "group", "color", "spool", "note",
+			"energy_wh", "energy_cost", "energy_currency",
 		})
 	}
 
 	for _, j := range jobs {
-		writeJob(out, j)
+		writeJob(out, j, f.Energy)
 	}
 
 	out.Flush()
@@ -1603,7 +1646,10 @@ func (rt *Routes) export(w http.ResponseWriter, r *http.Request) {
 // words is made safe for a spreadsheet. The times and the numbers are this
 // module's own writing and are left as they are, so a negative number stays
 // a number.
-func writeJob(out *csv.Writer, j ledger.Job) {
+//
+// A print's electricity is written on its first row only, so a column adds
+// up to what the prints used. Its cost is written where it counts.
+func writeJob(out *csv.Writer, j ledger.Job, rule ledger.EnergyRule) {
 	ended := ""
 	if j.Ended != nil {
 		ended = j.Ended.UTC().Format(time.RFC3339)
@@ -1616,13 +1662,27 @@ func writeJob(out *csv.Writer, j ledger.Job) {
 		safe(string(j.Attribution)), safe(string(j.ChargeTo)), safe(string(j.Review)),
 	}
 
+	power := []string{"", "", ""}
+
+	if e := j.Energy; e != nil {
+		power[0] = strconv.FormatFloat(e.Wh, 'f', 3, 64)
+
+		if rule.Counts(*e) {
+			power[1], power[2] = money(e.CostMicros), safe(e.Currency)
+		}
+	}
+
 	if len(j.Lines) == 0 {
-		_ = out.Write(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", "", ""))
+		_ = out.Write(append(append(head, "", "", "", "", "", "", "", "", "", "", safe(j.GroupName), "", "", ""), power...))
 
 		return
 	}
 
-	for _, l := range j.Lines {
+	for i, l := range j.Lines {
+		if i > 0 {
+			power = []string{"", "", ""}
+		}
+
 		price, cost := "", ""
 		if l.Priced {
 			price = money(l.MicrosPerGram * gramsPerKilogram)
@@ -1632,7 +1692,8 @@ func writeJob(out *csv.Writer, j ledger.Job) {
 		_ = out.Write(append(head[:len(head):len(head)],
 			safe(l.Tool), safe(l.Material), safe(string(l.Source)),
 			strconv.FormatFloat(l.MM, 'f', 1, 64), strconv.FormatFloat(l.Grams, 'f', 2, 64),
-			price, cost, safe(l.Currency), safe(l.Brand), safe(l.Name), safe(j.GroupName), safe(l.Color), safe(l.SpoolID), safe(l.Note)))
+			price, cost, safe(l.Currency), safe(l.Brand), safe(l.Name), safe(j.GroupName), safe(l.Color), safe(l.SpoolID), safe(l.Note),
+			power[0], power[1], power[2]))
 	}
 }
 

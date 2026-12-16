@@ -24,6 +24,7 @@ import (
 	"github.com/prusa3d/prusa-connect/sdk/storageapi"
 
 	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
+	"github.com/hanzov69/pcl-usage-accounting/internal/energy"
 	"github.com/hanzov69/pcl-usage-accounting/internal/groups"
 	"github.com/hanzov69/pcl-usage-accounting/internal/ledger"
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
@@ -70,6 +71,26 @@ type Spools interface {
 	Usage(ctx context.Context, print spools.Print) ([]spools.Use, bool)
 }
 
+// Power asks the extension that meters the printers' plugs what a print
+// used, as energy.Client does.
+type Power interface {
+	Of(ctx context.Context, deviceID, jobID string, ended time.Time) (reading energy.Reading, found, asked bool)
+}
+
+// How the electricity of a print is asked for. The power extension enters a
+// print a few seconds after it ends and says so in an event, which is the
+// usual way its figures arrive. It is asked only for a print whose event did
+// not come: a first time after powerWait, and once more after powerAgain for
+// a printer whose head was still moving. A start looks back powerSince for
+// prints that ended while this module was not running, at most powerLookBack
+// of them.
+const (
+	powerWait     = 20 * time.Second
+	powerAgain    = 3 * time.Minute
+	powerSince    = 48 * time.Hour
+	powerLookBack = 20
+)
+
 // counting is a spool extension that counts a print by itself a moment after
 // the print ends. An empty answer of such a one is asked for once more.
 type counting interface {
@@ -102,6 +123,19 @@ type Settings struct {
 	Currency string
 	// Policy is what happens to a print that did not finish.
 	Policy charge.Policy
+	// Electricity is when the cost of a print's electricity counts towards
+	// what the print cost. Empty counts where the currencies match.
+	Electricity ledger.EnergyMode
+}
+
+// EnergyRule is when the cost of electricity counts, as a report takes it.
+func (s Settings) EnergyRule() ledger.EnergyRule {
+	mode := s.Electricity
+	if mode == "" {
+		mode = ledger.EnergyMatching
+	}
+
+	return ledger.EnergyRule{Mode: mode, Currency: s.Currency}
 }
 
 // Recorded is what the follower tells other modules when a print is entered
@@ -126,6 +160,8 @@ type Follower struct {
 	// spools are the extensions that keep spools, the most trusted first.
 	// What one says of a tool is not asked of the next.
 	spools []Spools
+	// power is the extension that meters the printers' plugs, nil for none.
+	power Power
 	// pause waits between the two questions put to the spool extension.
 	pause func(context.Context)
 	// later does work after a wait, off the event stream: what another
@@ -262,7 +298,12 @@ func (f *Follower) Run(ctx context.Context) {
 		event.TypeDeviceTelemetrySampled, event.TypeDevicePresenceChanged, event.TypeDeviceRecordChanged,
 		event.TypeDeviceJobStarted, event.TypeDeviceJobSettled, event.TypeDeviceCommandAuthorized,
 		event.TypeDeviceTransferStarted,
+		// What the power extension says of a print it entered. A server
+		// without that extension never sends one.
+		energy.EventType,
 	}}
+
+	f.lookBackForPower(ctx)
 
 	for wait := firstRetry; ; {
 		// read says a window arrived, and applied that one was applied. Only
@@ -442,6 +483,12 @@ func (f *Follower) event(ctx context.Context, raw json.RawMessage) error {
 	}
 
 	switch envelope.Type {
+	case energy.EventType:
+		if reading, ok := energy.FromEvent(envelope.Data); ok {
+			return f.metered(ctx, reading)
+		}
+
+		return nil
 	case event.TypeDeviceCommandAuthorized:
 		var data event.CommandAuthorized
 		if json.Unmarshal(envelope.Data, &data) != nil || data.CommandID == "" || data.AuthID == "" {
@@ -890,8 +937,98 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	}
 
 	f.notify(ctx, recorded)
+	f.askPower(ctx, ledger.Unmetered{JobID: data.JobID, DeviceID: deviceID, Ended: data.Ended}, powerWait, powerAgain)
 
 	return nil
+}
+
+// metered keeps the electricity the power extension measured for a print. A
+// print the ledger does not hold, and one no plug measured, are left alone.
+func (f *Follower) metered(ctx context.Context, reading energy.Reading) error {
+	kept, ok := reading.Energy()
+	if !ok {
+		return nil
+	}
+
+	_, err := f.store.PutEnergy(ctx, kept)
+
+	return err
+}
+
+// askPower asks the power extension for the electricity of a settled print
+// once each wait has passed, until it is known. A print whose event arrived
+// in the meantime is not asked for, so a server where the events flow makes
+// no call at all.
+func (f *Follower) askPower(ctx context.Context, print ledger.Unmetered, waits ...time.Duration) {
+	if f.power == nil || len(waits) == 0 {
+		return
+	}
+
+	f.After(ctx, waits[0], func(ctx context.Context) {
+		if f.readPower(ctx, print) {
+			return
+		}
+
+		f.askPower(ctx, print, waits[1:]...)
+	})
+}
+
+// readPower reads one print's electricity from the power extension, and
+// answers true when there is nothing more to ask: the ledger has it, or the
+// extension is not there to be asked.
+func (f *Follower) readPower(ctx context.Context, print ledger.Unmetered) bool {
+	held, err := f.store.Job(ctx, print.JobID)
+	if err != nil || held.Energy != nil {
+		return true
+	}
+
+	reading, found, asked := f.power.Of(ctx, print.DeviceID, print.JobID, print.Ended)
+	if !asked {
+		return true
+	}
+
+	if !found {
+		return false
+	}
+
+	if err = f.metered(ctx, reading); err != nil {
+		f.log.WarnContext(ctx, "the electricity of a print could not be kept", "job", print.JobID, "error", err)
+	}
+
+	// A print the plug did not measure has no electricity to wait for.
+	return true
+}
+
+// lookBackForPower asks the power extension, once and off the stream, for
+// the recent prints that have no electricity: the ones that ended while this
+// module was not running. It stops at the first question that could not be
+// asked, which is a server without that extension.
+func (f *Follower) lookBackForPower(ctx context.Context) {
+	if f.power == nil {
+		return
+	}
+
+	f.After(ctx, powerWait, func(ctx context.Context) {
+		prints, err := f.store.WithoutEnergy(ctx, f.now().Add(-powerSince), powerLookBack)
+		if err != nil {
+			f.log.WarnContext(ctx, "the prints without electricity could not be read", "error", err)
+
+			return
+		}
+
+		for _, print := range prints {
+			reading, found, asked := f.power.Of(ctx, print.DeviceID, print.JobID, print.Ended)
+			if !asked {
+				return
+			}
+
+			if found {
+				if err = f.metered(ctx, reading); err != nil {
+					f.log.WarnContext(ctx, "the electricity of a print could not be kept", "job", print.JobID, "error", err)
+				}
+			}
+		}
+	})
 }
 
 // SetPause replaces the wait between the two questions put to the spool
@@ -910,6 +1047,19 @@ func (f *Follower) AlsoSpools(more ...Spools) *Follower {
 
 	return f
 }
+
+// WithPower gives the follower the extension that meters the printers'
+// plugs, which is asked for the electricity of a print it did not announce.
+// A nil one is no extension. It is called before Run.
+func (f *Follower) WithPower(power Power) *Follower {
+	f.power = power
+
+	return f
+}
+
+// SetClock replaces the clock the follower reads, for a test whose prints
+// are of another day.
+func (f *Follower) SetClock(now func() time.Time) { f.now = now }
 
 // SetLater replaces how work is done after a wait, for a test that does it
 // at once or when it chooses.

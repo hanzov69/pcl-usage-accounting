@@ -48,6 +48,7 @@
     type SummaryRow,
   } from './api';
   import {
+    energy,
     lastDays,
     MICROS_PER_UNIT,
     microsOf,
@@ -114,13 +115,43 @@
   const totals = $derived(
     (rows ?? []).reduce(
       (sum, row) => ({
-        cost: sum.cost + row.cost_micros,
+        // What the filament cost and the electricity that counts.
+        cost: sum.cost + row.total_cost_micros,
         grams: sum.grams + row.grams,
         prints: sum.prints + row.prints,
         failed: sum.failed + row.failed,
+        metered: sum.metered + row.metered_prints,
+        energyWh: sum.energyWh + row.energy_wh,
+        energyCost: sum.energyCost + row.energy_cost_micros,
       }),
-      { cost: 0, grams: 0, prints: 0, failed: 0 },
+      {
+        cost: 0,
+        grams: 0,
+        prints: 0,
+        failed: 0,
+        metered: 0,
+        energyWh: 0,
+        energyCost: 0,
+      },
     ),
+  );
+  /**
+   * Whether any print of the summary had its electricity measured. A server
+   * without an extension that meters the plugs shows nothing of electricity.
+   */
+  const metered = $derived(totals.metered > 0);
+  /**
+   * The currency some listed print's electricity is priced in when that is
+   * not ours and its cost is therefore left out, else empty.
+   */
+  const otherCurrency = $derived(
+    (jobs ?? []).find(
+      (job) =>
+        job.energy?.cost_micros !== undefined &&
+        !job.energy.counted &&
+        (job.energy.currency ?? '') !== '' &&
+        (job.energy.currency ?? '').toUpperCase() !== currency.toUpperCase(),
+    )?.energy?.currency ?? '',
   );
 
   /** Runs one read or write. A refusal is kept and shown above the view. */
@@ -578,7 +609,11 @@
         headingLevel="h2"
       />
     {:else}
-      <div class="grid grid-cols-2 gap-3 md:grid-cols-4">
+      <div
+        class={metered
+          ? 'grid grid-cols-2 gap-3 md:grid-cols-5'
+          : 'grid grid-cols-2 gap-3 md:grid-cols-4'}
+      >
         <StatusCard
           title={t('usage-accounting.total.cost')}
           value={money(totals.cost, currency)}
@@ -595,6 +630,17 @@
           title={t('usage-accounting.total.failed')}
           value={formatNumber(totals.failed)}
         />
+        {#if metered}
+          <StatusCard
+            title={t('usage-accounting.total.energy')}
+            value={totals.energyCost > 0
+              ? t('usage-accounting.energy.withCost', {
+                  energy: energy(totals.energyWh),
+                  cost: money(totals.energyCost, currency),
+                })
+              : energy(totals.energyWh)}
+          />
+        {/if}
       </div>
 
       <Card>
@@ -642,6 +688,11 @@
                 <TableHead class="text-end"
                   >{t('usage-accounting.col.unpriced')}</TableHead
                 >
+                {#if metered && by !== 'material'}
+                  <TableHead class="text-end"
+                    >{t('usage-accounting.col.energy')}</TableHead
+                  >
+                {/if}
                 <TableHead class="text-end"
                   >{t('usage-accounting.col.cost')}</TableHead
                 >
@@ -663,8 +714,15 @@
                       ? weight(row.unpriced_grams)
                       : ''}</TableCell
                   >
+                  {#if metered && by !== 'material'}
+                    <TableCell class="text-end"
+                      >{row.metered_prints > 0
+                        ? energy(row.energy_wh)
+                        : ''}</TableCell
+                    >
+                  {/if}
                   <TableCell class="text-end"
-                    >{money(row.cost_micros, currency)}</TableCell
+                    >{money(row.total_cost_micros, currency)}</TableCell
                   >
                 </TableRow>
               {/each}
@@ -684,6 +742,14 @@
     {:else}
       <Card>
         <CardContent class="flex flex-col gap-3">
+          {#if otherCurrency !== '' && admin}
+            <p class="text-sm text-muted-foreground">
+              {t('usage-accounting.energy.otherCurrency', {
+                currency: otherCurrency,
+                ours: currency,
+              })}
+            </p>
+          {/if}
           <Table>
             <TableHeader>
               <TableRow>
@@ -843,11 +909,26 @@
                   </TableCell>
                   <TableCell class="text-end">
                     {#if job.ended}
-                      {money(job.cost_micros, currency)}
+                      {money(job.total_cost_micros, currency)}
                       {#if job.unpriced}
                         <Badge variant="secondary" class="ms-2"
                           >{t('usage-accounting.badge.unpriced')}</Badge
                         >
+                      {/if}
+                      {#if job.energy}
+                        <div class="text-xs text-muted-foreground">
+                          {job.energy.counted
+                            ? t('usage-accounting.energy.included', {
+                                cost: money(
+                                  job.energy.cost_micros ?? 0,
+                                  currency,
+                                ),
+                                energy: energy(job.energy.wh),
+                              })
+                            : t('usage-accounting.energy.notCounted', {
+                                energy: energy(job.energy.wh),
+                              })}
+                        </div>
                       {/if}
                     {/if}
                   </TableCell>

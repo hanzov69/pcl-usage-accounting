@@ -34,6 +34,14 @@ export const weight = (grams: number): string =>
         maximumFractionDigits: 1,
       });
 
+/** Watt-hours as kilowatt-hours, to the watt-hour below one and to two places above. */
+export const energy = (wh: number): string =>
+  formatNumber(wh / 1000, {
+    style: 'unit',
+    unit: 'kilowatt-hour',
+    maximumFractionDigits: wh >= 1000 ? 2 : 3,
+  });
+
 /** The price a person typed per kilogram, as micros, or undefined when it is not a price. */
 export const microsOf = (text: string): number | undefined => {
   const amount = Number(text.trim().replace(',', '.'));

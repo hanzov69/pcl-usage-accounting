@@ -31,6 +31,12 @@
   "usage-accounting.total.weight": "Filament",
   "usage-accounting.total.prints": "Prints",
   "usage-accounting.total.failed": "Not finished",
+  "usage-accounting.total.energy": "Electricity",
+  "usage-accounting.col.energy": "Electricity",
+  "usage-accounting.energy.withCost": "{energy}, {cost}",
+  "usage-accounting.energy.included": "incl. {cost} electricity ({energy})",
+  "usage-accounting.energy.notCounted": "{energy} of electricity, not in the cost",
+  "usage-accounting.energy.otherCurrency": "Some electricity was measured and priced in {currency}, which is not the currency of your prices ({ours}), so its cost is left out. Set the same currency in both extensions, or set count_electricity to always.",
 
   "usage-accounting.col.prints": "Prints",
   "usage-accounting.col.failed": "Not finished",

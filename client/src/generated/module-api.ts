@@ -33,7 +33,7 @@ export interface paths {
         };
         /**
          * The prints as CSV
-         * @description The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown, newest first. The last column, note, is the note of the price rule that priced the line. It is answered a page of prints at a time, since the host relays no answer over one mebibyte: ask with offset 0, then on by limit, until a page comes back empty. The heading row is on the page at offset 0 only, so the pages put end to end are one file. A page that would not fit one answer is refused with PAGE_TOO_LARGE: ask again with a smaller limit. A cell of text that begins with =, +, -, @, a tab or a carriage return has an apostrophe put in front, so a spreadsheet does not read it as a formula. The answer is drawn only from the printers the server lists for the caller, asked of the host with the caller as the principal: a print on a printer the caller may not see is not in it. A print on a printer the server no longer has is answered to the person it is attributed to, and otherwise only to a person who may configure the module. When the host cannot say which printers the caller may see, the call is refused with ACCESS_UNKNOWN. The host takes view_resource on the module's instance before this is called.
+         * @description The prints the filter matches as CSV, one row per usage line and one for a print whose usage is unknown, newest first. The column note is the note of the price rule that priced the line. The last three columns are the print's electricity, written on its first row only so a column adds up: energy_wh, and energy_cost with energy_currency where that cost counts. It is answered a page of prints at a time, since the host relays no answer over one mebibyte: ask with offset 0, then on by limit, until a page comes back empty. The heading row is on the page at offset 0 only, so the pages put end to end are one file. A page that would not fit one answer is refused with PAGE_TOO_LARGE: ask again with a smaller limit. A cell of text that begins with =, +, -, @, a tab or a carriage return has an apostrophe put in front, so a spreadsheet does not read it as a formula. The answer is drawn only from the printers the server lists for the caller, asked of the host with the caller as the principal: a print on a printer the caller may not see is not in it. A print on a printer the server no longer has is answered to the person it is attributed to, and otherwise only to a person who may configure the module. When the host cannot say which printers the caller may see, the call is refused with ACCESS_UNKNOWN. The host takes view_resource on the module's instance before this is called.
          */
         get: operations["export-jobs"];
         put?: never;
@@ -385,6 +385,14 @@ export interface components {
             cost_micros: number;
             /** @description How many of the prints have no usage recorded. */
             unknown_usage: number;
+            /** @description How many of the prints have their electricity measured. Always 0 in a summary by material. */
+            metered_prints: number;
+            /** @description The electricity those prints used, in watt-hours. A print's electricity is not divided among its materials, so a summary by material has none. */
+            energy_wh: number;
+            /** @description The part of that electricity's cost that counts, in millionths of the currency unit. cost_micros leaves it out. */
+            energy_cost_micros: number;
+            /** @description cost_micros and energy_cost_micros. */
+            total_cost_micros: number;
         };
         Summary: {
             /**
@@ -486,12 +494,15 @@ export interface components {
             review: "none" | "pending" | "resolved";
             /** @description What it consumed in all, in grams. */
             grams: number;
-            /** @description What it cost in all, in millionths of the currency unit. */
+            /** @description What it cost in all, in millionths of the currency unit. The filament alone: total_cost_micros adds the electricity. */
             cost_micros: number;
             /** @description Whether some of what it consumed has no price. */
             unpriced: boolean;
             /** @description What each tool consumed. */
             lines: components["schemas"]["Line"][];
+            energy?: components["schemas"]["Energy"];
+            /** @description cost_micros and the cost of the print's electricity where that counts, in millionths of the currency unit. */
+            total_cost_micros: number;
         };
         JobPage: {
             /** @description How many prints the filter matches in all. With open=only, how many were answered. */
@@ -697,6 +708,21 @@ export interface components {
         RuleNote: {
             /** @description The note, one line of at most 100 characters. Empty takes the note away. */
             note: string;
+        };
+        /** @description The electricity one print used, as an extension that reads the printer's power plug measured it. */
+        Energy: {
+            /** @description The energy, in watt-hours. */
+            wh: number;
+            /** @description For how many seconds of the print the plug gave a reading. */
+            metered_s: number;
+            /** @description What the measuring extension says it cost, in millionths of currency. Absent where that extension has no price for electricity. */
+            cost_micros?: number;
+            /** @description The currency the measuring extension names, a label of its own settings. */
+            currency?: string;
+            /** @description Whether cost_micros is part of what the print cost. The setting count_electricity decides: where the currencies match, always or never. */
+            counted: boolean;
+            /** @description The extension that measured it, such as power-control. */
+            source: string;
         };
     };
     responses: {
