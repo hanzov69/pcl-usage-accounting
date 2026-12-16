@@ -22,6 +22,16 @@ const Module = "com.github.aux.prusa3d.simple-queue"
 // Source is how a print names the queue as the one that said whose it is.
 const Source = "print-queue"
 
+// Principal is who the server's audit trail names for a print the queue
+// started by itself.
+const Principal = "sink:simple-queue"
+
+// MayName says the queue's word is taken for a print the audit trail names
+// starter for: one the queue started, or one the trail names nobody for,
+// which is what this module sees without the role that reads the trail. A
+// print another program started is not the queue's to name a person for.
+func MayName(starter string) bool { return starter == "" || starter == Principal }
+
 // maxEntries is the most entries of one listing that are looked through.
 // The queue holds a few dozen waiting files and at most thirty ended ones.
 const maxEntries = 500

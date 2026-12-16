@@ -710,7 +710,7 @@ func (f *Follower) owner(ctx context.Context, deviceID string, data event.JobSta
 	// somebody. The queue knows the command before it knows the print, so
 	// this is the moment it can be asked by either. The print's end asks
 	// again and decides.
-	if charge.IsPerson(audit) {
+	if charge.IsPerson(audit) || !queue.MayName(audit) {
 		return nil
 	}
 
@@ -955,6 +955,8 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	case charge.IsPerson(audit):
 	case claimed != "":
 		namedBy = audit
+	case !queue.MayName(audit):
+		// Another program started it: the queue has no say in whose it is.
 	default:
 		var asked bool
 

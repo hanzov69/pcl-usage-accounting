@@ -105,9 +105,16 @@ func (r EnergyRule) counted(n int) (string, []any) {
 	return fmt.Sprintf("(e.cost_micros IS NOT NULL AND UPPER(TRIM(e.currency)) = $%d)", n), []any{currency}
 }
 
+// EnergyWithin is how long after a print ended its electricity may still be
+// entered or changed. The extension that meters says so as the print ends,
+// and is asked again for two days after: the ledger of last month is not
+// another program's to rewrite.
+const EnergyWithin = 72 * time.Hour
+
 // PutEnergy keeps the electricity of a print the ledger holds, over what was
 // kept of it before. It answers false for a print the ledger does not hold,
-// and for a figure no print can have.
+// for one that ended longer ago than EnergyWithin, and for a figure no print
+// can have.
 func (s *Store) PutEnergy(ctx context.Context, e Energy) (bool, error) {
 	if e.JobID == "" || e.Wh < 0 || e.Wh > MaxEnergyWh || e.MeteredS < 0 || e.CostMicros < 0 ||
 		len([]rune(e.Currency)) > MaxEnergyCurrency {
@@ -115,7 +122,9 @@ func (s *Store) PutEnergy(ctx context.Context, e Energy) (bool, error) {
 	}
 
 	var held int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE job_id = $1`, e.JobID).Scan(&held); err != nil {
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM jobs WHERE job_id = $1 AND (ended_at IS NULL OR ended_at >= $2)`,
+		e.JobID, at(s.now().Add(-EnergyWithin))).Scan(&held); err != nil {
 		return false, fmt.Errorf("look for print %s: %w", e.JobID, err)
 	}
 

@@ -90,6 +90,50 @@ extension whose call is not approved is treated as not installed.
 - A print the plug did not measure has no electricity, which is not the same as none used: it
   is left out, never entered as zero.
 
+### Security
+
+This version reads what five other extensions answer, so it was reviewed for what one of them
+could do if it were faulty or taken over, and for what a signed-in person with few rights could
+reach through the new routes. No way was found for a person to read or change what they could
+not before. Two things an extension could do were found and closed before release:
+
+- **Print queue could name a person for a print it did not start.** Its record was read for
+  any print the audit trail named no person for, also one another extension started. It is now
+  read only for a print the audit trail says the queue started, or names nobody for, which is
+  what this extension sees without the manager role. A print another extension started keeps
+  that extension as who started it.
+- **Connect Power Control could set the electricity of any print ever entered,** as often as
+  it liked, with a cost of up to 1,000,000 a print. A reading is now taken only for a print
+  that is running or ended within the last three days, so a closed month is not rewritten. A
+  cost is dropped, and the energy kept, when it is more than that energy could cost at
+  100,000 a kilowatt-hour. A reading metered for longer than a year is refused.
+
+What every answer of another extension is held to:
+
+- An answer is read only when it is a success, no larger than 4 MiB and well formed. Anything
+  else is that extension not being there.
+- Every name and id is stripped of control characters and cut to 120 characters, also those of
+  Spool-Sync, which were kept as sent before. Every color must be a color. Every weight, energy
+  and cost has a ceiling, and a figure outside it is dropped.
+- Every listing is cut: 64 tools and 256 spools for a print, 500 bookings and entries of a
+  queue, 5,000 filaments and spools of an extension, 5,000 prints of a day's electricity.
+- A person named by Print queue must be a person's name as the server writes one. An extension
+  names only a line nobody named, of a print already entered, and never changes its weight.
+- `GET /filaments` answers nothing to a person who sees only their own prints. The energy in
+  `GET /summary`, `GET /jobs`, `GET /jobs/{id}` and `GET /export` is narrowed to the same
+  people and printers as the rest of each answer.
+- The new columns of `GET /export` are written so a spreadsheet reads none of them as a formula.
+
+Known and left as it is: on a server where this extension may not read the audit trail, Print
+queue's word is taken for any print it lists, since nothing else says who started it. Connect
+Power Control is trusted for the electricity of a recent print, within the bounds above.
+
+### Changed
+
+- A server without Access & Groups got a warning in its log at the end of every print, saying
+  the person's group could not be read. Like every other optional extension it is now said
+  once, as information.
+
 ## 0.1.3 - 2026-12-15
 
 The first release on the marketplace's stable channel. Nothing an operator sees changes from

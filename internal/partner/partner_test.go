@@ -87,3 +87,31 @@ func TestGetWithoutWarn(t *testing.T) {
 		t.Fatal("Get = true for an extension that is gone")
 	}
 }
+
+// TestTextIsMadeFitToKeep: a name another extension gave carries no control
+// characters into the ledger, the export or the page, and is cut to length.
+func TestTextIsMadeFitToKeep(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, in string
+		limit    int
+		want     string
+	}{
+		{"plain", "Galaxy Black", 120, "Galaxy Black"},
+		{"trimmed", "  PLA \t", 120, "PLA"},
+		{"control characters", "Pru\x00sa\x1b[31mment\r\n", 120, "Prusa[31mment"},
+		{"cut", "abcdefghij", 5, "abcde"},
+		{"cut at a space", "abcd efgh", 5, "abcd"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := partner.Text(test.in, test.limit); got != test.want {
+				t.Errorf("Text(%q, %d) = %q, want %q", test.in, test.limit, got, test.want)
+			}
+		})
+	}
+}

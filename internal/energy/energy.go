@@ -34,8 +34,16 @@ const Source = "power-control"
 const EventType = Module + ".print.recorded"
 
 // maxCost is the most one print's electricity is taken to cost, in units of
-// the currency. A larger figure is a fault of whatever reported it.
-const maxCost = 1_000_000
+// the currency, and maxPerKWh the most a kilowatt-hour is taken to cost,
+// which holds in every currency a farm prices in. A larger figure is a fault
+// of whatever reported it. maxMeteredS is the longest a print is metered
+// for, a year, and maxPrints the most prints read of one day's answer.
+const (
+	maxCost     = 1_000_000
+	maxPerKWh   = 100_000
+	maxMeteredS = 366 * 24 * 60 * 60
+	maxPrints   = 5000
+)
 
 // day is how the extension names a day.
 const day = "2006-01-02"
@@ -68,14 +76,17 @@ func FromEvent(data json.RawMessage) (Reading, bool) {
 // the plug did not measure, and for a figure no print can have: the print
 // then has no electricity, which is said as that and never as zero.
 func (r Reading) Energy() (ledger.Energy, bool) {
-	if r.JobID == "" || r.MeteredS <= 0 || math.IsNaN(r.Wh) || r.Wh < 0 || r.Wh > ledger.MaxEnergyWh {
+	if r.JobID == "" || r.MeteredS <= 0 || r.MeteredS > maxMeteredS ||
+		math.IsNaN(r.Wh) || r.Wh < 0 || r.Wh > ledger.MaxEnergyWh {
 		return ledger.Energy{}, false
 	}
 
 	out := ledger.Energy{JobID: r.JobID, Wh: r.Wh, MeteredS: r.MeteredS, Source: Source, Currency: label(r.Currency)}
 
-	// A cost that cannot be one is dropped and the energy kept.
-	if r.Cost != nil && !math.IsNaN(*r.Cost) && *r.Cost >= 0 && *r.Cost <= maxCost {
+	// A cost that cannot be one is dropped and the energy kept: none is
+	// more than the energy could cost at any price.
+	if r.Cost != nil && !math.IsNaN(*r.Cost) && *r.Cost >= 0 && *r.Cost <= maxCost &&
+		*r.Cost <= r.Wh/1000*maxPerKWh {
 		out.Priced, out.CostMicros = true, int64(math.Round(*r.Cost*pricing.MicrosPerUnit))
 	}
 
@@ -134,7 +145,11 @@ func (c *Client) Of(ctx context.Context, deviceID, jobID string, ended time.Time
 
 		asked = true
 
-		for _, p := range body.Prints {
+		for i, p := range body.Prints {
+			if i == maxPrints {
+				break
+			}
+
 			if p.JobID == jobID {
 				// The currency is said once for the whole answer.
 				p.Currency = body.Currency

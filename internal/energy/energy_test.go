@@ -36,6 +36,9 @@ func TestAReadingIsKeptOnlyWhenAPlugMeasuredThePrint(t *testing.T) {
 		{name: "not a number", reading: energy.Reading{JobID: "j", Wh: math.NaN(), MeteredS: 60}},
 		{name: "more than any print", reading: energy.Reading{JobID: "j", Wh: 1e9, MeteredS: 60}},
 		{name: "a cost that cannot be one", reading: energy.Reading{JobID: "j", Wh: 10, MeteredS: 60, Cost: cost(-3)}, kept: true},
+		{name: "a cost no price gives that energy", reading: energy.Reading{JobID: "j", Wh: 1, MeteredS: 60, Cost: cost(1_000_000)}, kept: true},
+		{name: "the dearest a kilowatt-hour is taken to be", reading: energy.Reading{JobID: "j", Wh: 1000, MeteredS: 60, Cost: cost(100_000)}, kept: true, priced: true, micros: 100_000_000_000},
+		{name: "metered for longer than a year", reading: energy.Reading{JobID: "j", Wh: 10, MeteredS: 400 * 24 * 60 * 60}},
 		{name: "a label too long and with a control character", reading: energy.Reading{JobID: "j", Wh: 10, MeteredS: 60, Currency: "Kč\x07 per unit"}, kept: true, label: "Kč per u"},
 	}
 

@@ -121,10 +121,4 @@ func (m *Materials) Filaments(ctx context.Context) ([]Filament, bool) {
 const maxText = 120
 
 // text is a name another extension gave, cut to what a line keeps.
-func text(s string) string {
-	if runes := []rune(s); len(runes) > maxText {
-		return string(runes[:maxText])
-	}
-
-	return s
-}
+func text(s string) string { return partner.Text(s, maxText) }

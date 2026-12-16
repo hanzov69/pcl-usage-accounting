@@ -278,13 +278,6 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 				log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 				store := ledger.New(db, time.Now)
 				bus := busapi.NewClient(conn)
-				// The groups extension is asked through the host. Without it,
-				// or without the operator's approval of the call, every person
-				// reads as in no group.
-				groupOf := groups.Via(routesapi.NewClient(conn), func(ctx context.Context, subject, why string) {
-					log.WarnContext(ctx, "the group of a person could not be read", "subject", subject, "why", why)
-				})
-
 				// What each extension said for not answering, so it is said once.
 				var said sync.Map
 
@@ -298,6 +291,13 @@ func methods(opened *database, conn *wirerpc.Conn) wirerpc.Methods {
 						}
 					}
 				}
+
+				// The groups extension is asked through the host. Without it,
+				// or without the operator's approval of the call, every person
+				// reads as in no group, and that is said once like the rest.
+				groupOf := groups.Via(routesapi.NewClient(conn), func(ctx context.Context, _, why string) {
+					quiet("groups extension", "every person reads as in no group")(ctx, "/people", why)
+				})
 
 				// The spool extension, Spool-Sync, counts what a print took
 				// off each spool. Where it is not installed prints are entered

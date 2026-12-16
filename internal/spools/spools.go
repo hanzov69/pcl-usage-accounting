@@ -32,6 +32,10 @@ const Source = "spool-sync"
 const (
 	pageLimit = 100
 	maxPages  = 50
+	// maxFilaments is the most filaments taken from one extension, whatever
+	// it puts on a page, and maxUses the most spools taken for one print.
+	maxFilaments = pageLimit * maxPages
+	maxUses      = 256
 )
 
 // Print is the print a question is about: the host's id of it and the
@@ -144,12 +148,20 @@ func (c *Client) Usage(ctx context.Context, print Print) ([]Use, bool) {
 
 	uses := make([]Use, 0, len(body.Spools))
 
-	for _, u := range body.Spools {
+	for i, u := range body.Spools {
+		// No print takes from more spools than this.
+		if i == maxUses {
+			break
+		}
+
 		// A weight no print can have is read as not counted, and the tool is
 		// then entered from what this module measured.
 		if u.Grams <= 0 || u.Grams > usage.MaxGrams {
 			continue
 		}
+
+		u.Tool, u.SpoolID = text(u.Tool), text(u.SpoolID)
+		u.Name, u.Brand, u.Material = text(u.Name), text(u.Brand), text(u.Material)
 
 		// A color that is neither a number nor a plain name is dropped: it
 		// is shown as a swatch and written into the export.
@@ -254,8 +266,17 @@ func filaments(ctx context.Context, asks *partner.Client) ([]Filament, bool) {
 		}
 
 		for _, f := range body.Rows {
+			if len(out) == maxFilaments {
+				return out, true
+			}
+
 			if !pricing.ValidColor(f.ColorRGBA) {
 				f.ColorRGBA = ""
+			}
+
+			f.UUID, f.Brand, f.Name, f.Type = text(f.UUID), text(f.Brand), text(f.Name), text(f.Type)
+			if f.UUID == "" {
+				continue
 			}
 
 			out = append(out, f)

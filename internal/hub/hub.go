@@ -34,8 +34,10 @@ const Source = "filament-hub"
 // and how long the list of spools is used before it is read again.
 const (
 	bookingLimit = 500
-	spoolsKept   = time.Minute
-	maxText      = 120
+	// maxSpools is the most spools kept of what the extension lists.
+	maxSpools  = 5000
+	spoolsKept = time.Minute
+	maxText    = 120
 )
 
 // The states of a booking that is done with: its spool is known, or it
@@ -105,6 +107,11 @@ func (c *Client) Named(ctx context.Context, print spools.Print) (uses []spools.U
 	query := url.Values{"limit": {strconv.Itoa(bookingLimit)}}
 	if !c.asks.Get(ctx, "/bookings", query.Encode(), &body) {
 		return nil, true, false
+	}
+
+	// No more is read than was asked for.
+	if len(body.Bookings) > bookingLimit {
+		body.Bookings = body.Bookings[:bookingLimit]
 	}
 
 	var (
@@ -220,9 +227,15 @@ func (c *Client) spools(ctx context.Context) (map[int64]spool, bool) {
 		return nil, false
 	}
 
+	if len(body.Spools) > maxSpools {
+		body.Spools = body.Spools[:maxSpools]
+	}
+
 	out := make(map[int64]spool, len(body.Spools))
 	for _, s := range body.Spools {
-		out[s.ID] = s
+		if s.ID > 0 {
+			out[s.ID] = s
+		}
 	}
 
 	c.held, c.readAt = out, c.now()
@@ -250,11 +263,4 @@ func color(hex string) string {
 }
 
 // text is a name another extension gave, cut to what a line keeps.
-func text(s string) string {
-	s = strings.TrimSpace(s)
-	if runes := []rune(s); len(runes) > maxText {
-		return string(runes[:maxText])
-	}
-
-	return s
-}
+func text(s string) string { return partner.Text(s, maxText) }

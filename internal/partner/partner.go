@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
 )
@@ -81,4 +83,22 @@ func (c *Client) Get(ctx context.Context, path, query string, v any) bool {
 	}
 
 	return true
+}
+
+// Text is a name or an id another extension gave, made fit to keep and to
+// show: without control characters, trimmed, and cut to limit characters.
+func Text(s string, limit int) string {
+	s = strings.TrimSpace(strings.Map(func(c rune) rune {
+		if unicode.IsControl(c) {
+			return -1
+		}
+
+		return c
+	}, s))
+
+	if runes := []rune(s); len(runes) > limit {
+		return strings.TrimSpace(string(runes[:limit]))
+	}
+
+	return s
 }

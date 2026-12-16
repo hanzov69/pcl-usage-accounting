@@ -49,6 +49,16 @@ func TestTheElectricityOfAPrintIsKeptAndCountedAsTheOperatorChose(t *testing.T) 
 		put(ledger.Energy{JobID: "a", Wh: -1, MeteredS: 60}, false)
 		put(ledger.Energy{JobID: "a", Wh: 1, MeteredS: 60, Currency: "far too long"}, false)
 
+		// A print that ended longer ago than EnergyWithin is not another
+		// program's to rewrite: nothing is entered for it, and nothing kept
+		// of it is changed.
+		settle(t, s, ledger.Settlement{Start: start("old", "p1", -ledger.EnergyWithin), ChargeTo: charge.TargetUser})
+		put(ledger.Energy{JobID: "old", Wh: 5, MeteredS: 60, Priced: true, CostMicros: 1, Source: "power-control"}, false)
+
+		if old, err := s.Job(ctx, "old"); err != nil || old.Energy != nil {
+			t.Fatalf("the old print reads %+v, %v", old.Energy, err)
+		}
+
 		job, err := s.Job(ctx, "b")
 		if err != nil || job.Energy == nil || job.Energy.Wh != 200 || job.Energy.CostMicros != 30_000 || !job.Energy.Priced ||
 			job.Energy.Currency != "EUR" || job.Energy.Source != "power-control" || job.Energy.ReadAt.IsZero() {

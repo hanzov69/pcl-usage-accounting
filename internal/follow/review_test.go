@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -192,6 +193,55 @@ func TestWhatTheQueueSaidAtTheStartStandsWhenItCannotBeAskedAtTheEnd(t *testing.
 
 		if job, err = store.Job(ctx, "j1"); err != nil || job.NamedBy != "sink:requests" {
 			t.Errorf("claimed afterwards the print is named by %q, %v", job.NamedBy, err)
+		}
+	})
+}
+
+// TestTheQueueNamesNobodyForAPrintAnotherProgramStarted: the queue's record
+// is its word on its own prints. One that lists a print another extension
+// started, by fault or on purpose, does not put that print on a person, and
+// is not asked about it. A print the audit trail names nobody for is still
+// the queue's to name, which is all this module sees without the role that
+// reads the trail.
+func TestTheQueueNamesNobodyForAPrintAnotherProgramStarted(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		queue := &lined{
+			byCommand: map[string]string{"c1": "user:ana", "c2": "user:ana"},
+			byJob:     map[string]string{"j1": "user:ana", "j2": "user:ana"},
+		}
+
+		store := through(t, db, []string{"0"}, nil,
+			func(f *follow.Follower) *follow.Follower { return f.WithQueue(queue) }, nil,
+			busapi.Window{Events: []json.RawMessage{
+				envelope(event.TypeDeviceCommandAuthorized, "p1", event.CommandAuthorized{CommandID: "c1", AuthType: "sink", AuthID: "requests"}),
+				envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", CommandID: "c1", Started: begun}),
+			}},
+			busapi.Window{Events: []json.RawMessage{
+				envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+					JobID: "j1", Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+				}),
+				envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j2", CommandID: "c2", Started: begun.Add(2 * time.Hour)}),
+			}},
+			busapi.Window{Events: []json.RawMessage{
+				envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+					JobID: "j2", Started: begun.Add(2 * time.Hour), Ended: begun.Add(3 * time.Hour), Outcome: event.JobFinished, Progress: 100,
+				}),
+			}})
+
+		job, err := store.Job(ctx, "j1")
+		if err != nil || job.Subject != "sink:requests" || job.Attribution != charge.SourceAudit || job.NamedBy != "" {
+			t.Errorf("another program's print reads %q, %s, named by %q, %v", job.Subject, job.Attribution, job.NamedBy, err)
+		}
+
+		for _, asked := range queue.asked {
+			if strings.Contains(asked, "/j1/") {
+				t.Errorf("the queue was asked about another program's print: %s", asked)
+			}
+		}
+
+		if job, err = store.Job(ctx, "j2"); err != nil || job.Subject != "user:ana" || job.NamedBy != "print-queue" {
+			t.Errorf("a print nobody is named for reads %q, named by %q, %v", job.Subject, job.NamedBy, err)
 		}
 	})
 }
