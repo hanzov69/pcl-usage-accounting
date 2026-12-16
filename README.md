@@ -8,8 +8,13 @@ It is made for a shared farm: a school, a makerspace, a lab or an office where s
 print on the same machines and somebody wants to know where the filament went.
 
 Status: on the Prusa Connect marketplace. Install it from the Extensions page of your server.
-Built and tested against Prusa Connect `0.1.0-beta.3`. To build it yourself, see
-[Trying it](#trying-it).
+Built and tested against Prusa Connect `0.1.0-beta.3` and `0.1.0-beta.4`. To build it yourself,
+see [Trying it](#trying-it).
+
+New in 0.1.4, on the marketplace's beta channel: it works with Prusa's Print queue and
+Materials, Filament hub and Connect Power Control, beside Spool-Sync and Access & Groups. See
+[What it works with](#what-it-works-with). The [changelog](CHANGELOG.md) says what each adds
+and what the release was reviewed for.
 
 ![Usage Accounting: find out who keeps printing Benchys with the good filament](docs/cover.png)
 
@@ -55,7 +60,25 @@ Usage Accounting finds it by itself. There is nothing to configure here.
 | Another queue or scheduler extension | It can say who a print it started is for, so the cost goes to the person and not to the queue. See [For other extensions](#for-other-extensions). |
 | [PCL-U1-Driver](https://github.com/hanzov69/PCL-U1-Driver) 0.1.9 or later | Per-head measurement on a Snapmaker U1. |
 
-Each of these is optional and is found when installed. None needs a setting here.
+Each of these is optional and is found when installed. None needs a setting here, and none is
+needed: one that is absent, stopped or whose call you did not approve is read as not installed,
+and a print is entered from this extension's own measurement.
+
+Where several are installed, each is asked for what it knows best:
+
+- **Who printed:** the server's audit trail, then a claim another extension made for its own
+  print, then Print queue's record, then the printer's default owner.
+- **Which filament, and how much:** Spool-Sync's count of the spool, then this extension's own
+  measurement named by what Materials has on the tool, then by the spool Filament hub booked.
+  What one says of a tool is not asked of the next.
+- **What it cost:** the price of the extension that named the filament, as under
+  [How a price is found](#how-a-price-is-found), and the electricity Connect Power Control
+  figured.
+
+What another extension answers is not taken on trust: every name is cleaned and cut, every
+color checked, every figure held to a ceiling and every listing cut short. Print queue's word
+is taken only for a print it started or one nobody is named for, and Connect Power Control's
+only for a print that is running or ended in the last three days.
 
 ## Electricity
 
@@ -101,7 +124,8 @@ not track spools:
   print held for an administrator to review.
 
 What it does not do alone: report by group, which needs Access & Groups, and know which spool or
-which exact filament a print used, which needs Spool-Sync or a person saying so.
+which exact filament a print used, which needs Spool-Sync, Materials, Filament hub or a person
+saying so.
 
 ![The prints of a period, with who printed each, the filament, how it was measured and the cost](docs/prints.jpg)
 
@@ -159,7 +183,8 @@ What a print cost is not an operator's to change afterwards:
 - **Everybody who can open the page sees their own prints and costs**, and nobody else's: the
   summary, the prints and the export are all narrowed to them. Of the rest they are told the
   printers their own prints were made on and the prices in force, without who wrote them. They
-  are not told the other printers, the default owners, the retired prices or the Spool-Sync stock.
+  are not told the other printers, the default owners, the retired prices or the stock of the
+  extensions that keep spools.
 - **A person who may operate the extension sees everybody's prints** and is the one who keeps
   the price book, reassigns prints and sets default owners. Only such a person can change
   anything.
@@ -223,7 +248,7 @@ prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.4 -config 
 ## Known limits
 
 - Seen on Prusa Connect 0.1.0-beta.2 and 0.1.0-beta.3: after installing or upgrading this
-  extension beside Access & Groups or Spool-Sync, its calls to them may be refused until the
+  extension beside any extension it works with, its calls to them may be refused until the
   server itself is restarted. The log says "did not name ... under calls" or "serves no method
   routes.call". Until then prints are entered from this extension's own measurement, and there is
   no report by group.
@@ -252,7 +277,9 @@ prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.4 -config 
   wrote the file wrote the weight its print is charged for, up to 100 kg a tool.
 - If this extension is not running when a print starts, the filament fed before it came back is
   not counted.
-- Only material is costed. Machine time, electricity and fees are not.
+- Filament is costed, and electricity where Connect Power Control meters the plug. Machine
+  time and fees are not.
+- Connect Power Control has been tested with simulated plugs, not yet with a real one.
 - The server offers no place for an extension to add a column to its Jobs page, so a print's
   owner and cost are shown on the Accounting page and on the printer's own page.
 

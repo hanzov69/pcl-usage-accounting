@@ -7,88 +7,114 @@ Write the entry in the same change as the code. One bullet per behaviour a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
-## 0.1.4 - beta, not yet released
+## 0.1.4 - 2026-12-16
 
-Works with four more extensions of the marketplace: Prusa's Print queue and Materials, Filament
-hub and Connect Power Control. Every one is optional. With none of them installed nothing
-changes, and with any of them a print says more: whose it is, which filament it used, what its
-electricity cost. Upgrading asks for one new approval for each, the call to it, and an
-extension whose call is not approved is treated as not installed.
+Works with four more extensions of the marketplace: Prusa's **Print queue** and **Materials**,
+**Filament hub** and **Connect Power Control**, beside Spool-Sync and Access & Groups as
+before. With any of them installed a print says more: whose it is, which filament it used,
+what its electricity cost. A beta, for the marketplace's beta channel; the stable release
+that follows it is 0.2.0.
+
+What an upgrade asks, and what it does not:
+
+- **Every one of the six is optional.** With none installed nothing changes from 0.1.3. One
+  that is absent, stopped, or whose call was not approved is read as not installed, said once
+  in the log as information, and a print is always entered from this extension's own
+  measurement. Tried on a running server with all of them switched off, and with one on.
+- **Four new approvals, nothing else.** The manifest lists the four new extensions under
+  `calls` and `suggest`, each with its reason. It asks for no new permission.
+- **The database gains one table and two columns.** The three migrations only add: a print's
+  electricity, which extension named its person, and which extension keeps a line's filament.
+  Nothing entered before is rewritten, except that a line Spool-Sync named now also says so
+  as its `filament_source`.
+- **One new setting,** `count_electricity`, a switch that is on unless turned off.
+- Tested against Print queue 0.1.5, Materials 0.3.6, Filament hub 0.1.1, Connect Power Control
+  0.7.0 and Spool-Sync 0.2.2 on Prusa Connect 0.1.0-beta.3, and on a farm of four printers on
+  0.1.0-beta.4 with Spool-Sync and Access & Groups. Connect Power Control was tested with
+  simulated plugs, not yet with a real one.
 
 ### Added
 
-- **Whoever queued it, with Prusa's Print queue.** A print the queue starts by itself was
-  attributed to the queue, or to the printer's default owner. It now goes to the person who put
-  the file on the queue, or who pressed start on it there, read from the queue's own record.
-  The printer's card says so while the print runs. A person the audit trail names still comes
-  first, then a claim made with `PUT /claims`, then the queue, then the default owner.
-- `GET /jobs` and `GET /jobs/{id}` answer `named_by` for a print whose `attribution` is
-  `extension`: `print-queue`, or the principal of the extension that claimed it. The Prints view
-  says "Queued in Print queue" under the person.
-- This works without the manager role that reading the audit trail needs: where no person is
+#### Whose print it is, with Prusa's Print queue
+
+- A print the queue starts by itself was attributed to the queue, or to the printer's default
+  owner. It now goes to the person who put the file on the queue, or who pressed start on it
+  there, read from the queue's own record. The printer's card says so while the print runs.
+- The order is: a person the audit trail names, then a claim made with `PUT /claims`, then the
+  queue, then the printer's default owner.
+- It works without the manager role that reading the audit trail needs: where no person is
   named for a print, the queue is asked whether it holds it.
-- **The filament on the tool, with Prusa's Materials.** Where Materials is installed and a tool
-  has a material or a spool assigned, a print's line carries that filament: its brand, product,
-  color, id and spool, with `spool_source` `materials`. The weight is still what this extension
-  measured, and `source` says so. A line is then priced by a price written for that filament.
-- `GET /filaments` lists what Materials has in stock, with `source` `materials`, so the Prices
-  view offers them to pick from, and a price written for one is linked to it by id.
-- **Several extensions that keep spools, side by side.** A farm trying or moving between
-  Spool-Sync, Materials and Filament hub may hold the same filament in each. `GET /filaments`
-  now lists what every installed one has in stock, each filament with its `source`, and
-  answers the extensions that were asked as `sources`. The Prices view offers them all and
-  says beside each where it is kept.
-- A price linked to a filament is that extension's price for it. A price for the same id kept
-  in another extension sits beside it and replaces nothing, and a print's line is priced by the
-  price of the extension that named it. A line now says which that is as `filament_source`,
-  and `PUT /jobs/{id}/lines/{line}/material` takes it. A price written before this, with no
-  `filament_source`, still prices its id wherever it is kept.
-- A price linked to a filament now says on the Prices view which extension keeps it.
-- Materials keeps no history of a tool. A spool changed during a print names the print by the
-  spool it ended on.
-- **The Spoolman spool, with Filament hub.** Where Filament hub books a print onto a spool in
-  Spoolman, the print's line carries that spool: its maker, its filament's name, its color and
-  Spoolman's id of it, with `spool_source` `filament-hub`. The weight is still what this
-  extension measured. Filament hub knows the spool some seconds after a print ends, so a print
-  is entered at once and its lines are named 15 seconds later, and asked for twice more over
-  five minutes where the booking was not done yet.
-- A line named this way is priced again, by a price written for that maker or filament where
-  there is one. Both the filament and what it did to the cost are in the print's changes, under
-  `filament-hub`.
-- Only a line nobody named is named this way. What Spool-Sync, Materials or a person said of a
-  line stands.
+- `GET /jobs` and `GET /jobs/{id}` answer `named_by` for a print whose `attribution` is
+  `extension`: `print-queue`, or the principal of the extension that claimed it. The Prints
+  view says "Queued in Print queue" under the person. `named_by` follows the person: an
+  extension that claims a print after it ended is named, and a print a person gives to
+  someone else names no extension.
+
+#### Which filament it used, with Materials and Filament hub
+
+- **Materials.** Where a tool has a material or a spool assigned, a print's line carries that
+  filament: its brand, product, color, id and spool, with `spool_source` `materials`. Materials
+  keeps no history of a tool, so a spool changed during a print names the print by the spool
+  it ended on.
+- **Filament hub.** Where it books a print onto a spool in Spoolman, the print's line carries
+  that spool: its maker, its filament's name, its color and Spoolman's id of it, with
+  `spool_source` `filament-hub`. The hub knows the spool some seconds after a print ends, so a
+  print is entered at once and its lines are named 15 seconds later, and asked for twice more
+  over five minutes where the booking was not done yet. The filament and what it did to the
+  cost are in the print's changes, under `filament-hub`.
 - Filament hub says which tool a spool was on only for a printer with trays. For any other, a
   booking is matched to a print's line by the length it counted, and where that is not clear
   the line is left as it was: none is guessed at.
+- **The weight is always this extension's own** for a line these two name, and `source` says
+  how it was measured. Spool-Sync, which counts what a print took off a spool, is asked first
+  and its count stands.
+- Only a line nobody named is named by Materials or Filament hub. What Spool-Sync or a person
+  said of a line stands.
+- A tool that took from two spools during a print, as Spool-Sync counts one that ran out, is
+  entered with a line for each.
+
+#### Prices, where several extensions keep spools
+
+- A farm trying or moving between Spool-Sync, Materials and Filament hub may hold the same
+  filament in each. `GET /filaments` now lists what every installed one has in stock, each
+  filament with its `source`, and answers the extensions that were asked as `sources`. The
+  Prices view offers them all and says beside each where it is kept.
+- A price linked to a filament is that extension's price for it. A price for the same id kept
+  in another extension sits beside it and replaces nothing, and a print's line is priced by
+  the price of the extension that named it. A line says which that is as `filament_source`,
+  and `PUT /jobs/{id}/lines/{line}/material` takes it.
+- A price written before this, or one that names no `filament_source`, prices its id wherever
+  it is kept, and writing one replaces every price in force for that id.
 - Filament hub lists Spoolman's spools and passes no id of the filament a spool is of. Its
   spools are offered on the Prices view one by one, and a price linked to one is for that
   spool, by Spoolman's id of it. A price written by maker, product and color covers every
   spool of a filament.
-- A tool that took from two spools during a print, as Spool-Sync counts one that ran out, is
-  entered with a line for each.
-- `named_by` follows the person: an extension that claims a print after it ended is named, and
-  a print a person gives to someone else names no extension. `GET /export` writes it only for
-  a print an extension attributed.
-- A price for a filament id that names no `filament_source` replaces every price in force for
-  that id.
-- **Electricity, with Connect Power Control.** Where that extension meters a printer's plug, a
-  print carries the electricity it used and what that cost. `GET /jobs` and `GET /jobs/{id}`
-  answer it as `energy` (`wh`, `metered_s`, `cost_micros`, `currency`, `counted`, `source`) and
-  add `total_cost_micros`, the filament and the electricity that counts. `GET /summary` adds
-  `metered_prints`, `energy_wh`, `energy_cost_micros` and `total_cost_micros` to each row, and
-  has no electricity in a summary by material. `GET /export` ends each row with `energy_wh`,
-  `energy_cost` and `energy_currency`, filled on the first row of a print, and after them
-  `named_by` (the extension that named the person, such as `print-queue`) and
-  `filament_source` (the extension that keeps the line's filament). `cost_micros` is
-  still the filament alone, everywhere.
+
+#### What its electricity cost, with Connect Power Control
+
+- Where that extension meters a printer's plug, a print carries the electricity it used and
+  what that cost. The price per kilowatt-hour stays in Connect Power Control.
+- `GET /jobs` and `GET /jobs/{id}` answer it as `energy` (`wh`, `metered_s`, `cost_micros`,
+  `currency`, `counted`, `source`) and add `total_cost_micros`, the filament and the
+  electricity that counts. `GET /summary` adds `metered_prints`, `energy_wh`,
+  `energy_cost_micros` and `total_cost_micros` to each row, and has no electricity in a
+  summary by material. `cost_micros` is still the filament alone, everywhere.
 - The page shows an Electricity figure beside Filament, an Electricity column in the summary,
   and under each print's cost what its electricity added. The Cost figures are now the total.
   A server where nothing is metered shows none of this.
-- The setting `count_electricity`, a switch that is on unless you turn it off: on adds a
-  print's electricity to its cost, off shows the energy and counts no cost. The page tells an
-  administrator when Connect Power Control prices in a currency other than `currency`.
+- The setting `count_electricity`: on adds a print's electricity to its cost, off shows the
+  energy and counts no cost. The page tells an administrator when Connect Power Control prices
+  in a currency other than `currency`.
 - A print the plug did not measure has no electricity, which is not the same as none used: it
   is left out, never entered as zero.
+
+#### In the export
+
+- `GET /export` ends each row with five new columns: `energy_wh`, `energy_cost` and
+  `energy_currency`, filled on the first row of a print, then `named_by` (the extension that
+  named the person, such as `print-queue`, written only for a print an extension attributed)
+  and `filament_source` (the extension that keeps the line's filament). The columns before
+  them are as they were.
 
 ### Security
 

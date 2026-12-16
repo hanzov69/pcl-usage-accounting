@@ -13,7 +13,7 @@ kind: sink
 version: 0.1.4
 license: OCL v1.1 + Micro v1 + NoSaaS v1 + SWAtt v1
 title: Usage Accounting
-summary: Keeps a ledger of the filament each print used, who printed it and what it cost, with reports per person, group, printer and material. Works alone, and best beside Spool-Sync and Access & Groups.
+summary: Keeps a ledger of the filament each print used, who printed it and what it cost, with reports per person, group, printer and material. Works alone, and with Spool-Sync, Materials, Filament hub, Print queue, Connect Power Control and Access & Groups.
 codeowner: MrChristian
 # The module wire major the process half speaks.
 contract_major: 1
