@@ -11,13 +11,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/hanzov69/pcl-usage-accounting/internal/charge"
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
 )
 
 // The longest texts a route takes, counted in characters.
 const (
-	// maxLabel is a host id: a DNS-1123 label.
-	maxLabel = 63
 	// maxKey is the id of a print, a command or a printer in a claim.
 	maxKey = 128
 	// maxName is a maker, a product line, a material type or a filament id.
@@ -34,25 +33,7 @@ const personPrefix = "user:"
 // isPerson says the subject is a person as the host names one: user: and
 // then a DNS-1123 label, which is lower-case letters, digits and hyphens,
 // beginning and ending with a letter or a digit, 63 characters at most.
-func isPerson(subject string) bool {
-	id, person := strings.CutPrefix(subject, personPrefix)
-	if !person || id == "" || len(id) > maxLabel {
-		return false
-	}
-
-	for i := range len(id) {
-		c := id[i]
-
-		switch {
-		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
-		case c == '-' && i > 0 && i < len(id)-1:
-		default:
-			return false
-		}
-	}
-
-	return true
-}
+func isPerson(subject string) bool { return charge.IsNamedPerson(subject) }
 
 // isKey says the text can be the id of a print, a command or a printer:
 // letters, digits and . _ : -, and no longer than such an id is.

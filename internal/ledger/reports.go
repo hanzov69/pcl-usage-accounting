@@ -184,11 +184,14 @@ type Job struct {
 	TimePrintingS *int64
 	Subject       string
 	Attribution   charge.Source
-	ChargeTo      charge.Target
-	Review        charge.Review
-	GroupID       int64
-	GroupName     string
-	Lines         []PricedLine
+	// NamedBy is which extension named the person, for a print another
+	// extension named one for, else empty.
+	NamedBy   string
+	ChargeTo  charge.Target
+	Review    charge.Review
+	GroupID   int64
+	GroupName string
+	Lines     []PricedLine
 	// Energy is the electricity the print used, nil where no extension
 	// measured it.
 	Energy *Energy
@@ -228,7 +231,7 @@ func (s *Store) Page(ctx context.Context, f Filter) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT j.job_id, j.device_id, j.device_name, j.device_job_id, j.path, j.display_name, j.command_id,
 			j.started_at, j.ended_at, j.outcome, j.progress, j.time_printing_s,
-			j.subject, j.attribution, j.charge_to, j.review, j.group_id, j.group_name
+			j.subject, j.attribution, j.named_by, j.charge_to, j.review, j.group_id, j.group_name
 		FROM jobs j `+where+fmt.Sprintf(`
 		ORDER BY COALESCE(j.ended_at, j.started_at) DESC, j.job_id DESC LIMIT %d OFFSET %d`, limit, max(f.Offset, 0)),
 		args...)
@@ -365,7 +368,7 @@ func (s *Store) Job(ctx context.Context, jobID string) (Job, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT j.job_id, j.device_id, j.device_name, j.device_job_id, j.path, j.display_name, j.command_id,
 			j.started_at, j.ended_at, j.outcome, j.progress, j.time_printing_s,
-			j.subject, j.attribution, j.charge_to, j.review, j.group_id, j.group_name
+			j.subject, j.attribution, j.named_by, j.charge_to, j.review, j.group_id, j.group_name
 		FROM jobs j WHERE j.job_id = $1`, jobID)
 	if err != nil {
 		return Job{}, fmt.Errorf("read print %s: %w", jobID, err)
@@ -408,7 +411,7 @@ func scanJobs(rows *sql.Rows) ([]Job, error) {
 
 		if err := rows.Scan(&j.JobID, &j.DeviceID, &j.DeviceName, &j.DeviceJobID, &j.Path, &j.DisplayName,
 			&j.CommandID, &started, &ended, &j.Outcome, &j.Progress, &printing,
-			&j.Subject, &attribution, &to, &review, &j.GroupID, &j.GroupName); err != nil {
+			&j.Subject, &attribution, &j.NamedBy, &to, &review, &j.GroupID, &j.GroupName); err != nil {
 			return nil, fmt.Errorf("read the prints: %w", err)
 		}
 
