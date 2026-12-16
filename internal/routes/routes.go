@@ -72,10 +72,12 @@ const (
 	kindSink      = "sink"
 )
 
-// Filaments lists the filaments the spool extension holds, as spools.Client
-// does. It answers false where that extension is not installed.
+// Filaments lists the filaments an extension that keeps spools holds, as
+// spools.Client does. It answers false where that extension is not
+// installed. Source is how a price rule names the extension.
 type Filaments interface {
 	Filaments(ctx context.Context) ([]spools.Filament, bool)
+	Source() string
 }
 
 // Printers is the follower's view of the fleet.
@@ -93,7 +95,8 @@ type Routes struct {
 	access    Access
 	fleet     Fleet
 	sights    sights
-	filaments Filaments
+	// filaments are the extensions that keep spools, the most trusted first.
+	filaments []Filaments
 	who       func(*http.Request) string
 	log       *slog.Logger
 	mux       *http.ServeMux
@@ -200,10 +203,16 @@ func (rt *Routes) WithFleet(fleet Fleet) *Routes {
 	return rt
 }
 
-// WithFilaments gives the routes the spool extension's filaments, which a
-// price can then be written for by picking one.
-func (rt *Routes) WithFilaments(filaments Filaments) *Routes {
-	rt.filaments = filaments
+// WithFilaments gives the routes the filaments of the extensions that keep
+// spools, the most trusted first. A price can then be written for one by
+// picking it. The first extension that answers is the one listed: a server
+// keeps its spools in one place.
+func (rt *Routes) WithFilaments(filaments ...Filaments) *Routes {
+	for _, f := range filaments {
+		if f != nil {
+			rt.filaments = append(rt.filaments, f)
+		}
+	}
 
 	return rt
 }
@@ -1085,9 +1094,10 @@ func ruleOf(r ledger.Rule) ruleBody {
 	}
 }
 
-// listFilaments answers the filaments the spool extension has stock of, so a
-// price is written by picking one and not by typing its name again. Without
-// that extension it answers none, and prices are written by name.
+// listFilaments answers the filaments an extension that keeps spools has
+// stock of, so a price is written by picking one and not by typing its name
+// again. Without such an extension it answers none, and prices are written
+// by name.
 func (rt *Routes) listFilaments(w http.ResponseWriter, r *http.Request) {
 	type filamentBody struct {
 		UUID  string `json:"uuid"`
@@ -1104,19 +1114,23 @@ func (rt *Routes) listFilaments(w http.ResponseWriter, r *http.Request) {
 	// their own prints is answered none of it.
 	_, restricted := rt.own(r)
 
-	if rt.filaments != nil && !restricted {
-		var held []spools.Filament
+	source := ""
 
-		if held, available = rt.filaments.Filaments(r.Context()); available {
+	if !restricted {
+		for _, kept := range rt.filaments {
+			held, there := kept.Filaments(r.Context())
+			if !there {
+				continue
+			}
+
+			available, source = true, kept.Source()
+
 			for _, f := range held {
 				out = append(out, filamentBody{UUID: f.UUID, Brand: f.Brand, Name: f.Name, Type: f.Type, Color: f.ColorRGBA})
 			}
-		}
-	}
 
-	source := ""
-	if available {
-		source = spools.Source
+			break
+		}
 	}
 
 	answer(w, http.StatusOK, map[string]any{"available": available, "source": source, "filaments": out})

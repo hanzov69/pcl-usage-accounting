@@ -55,7 +55,7 @@ func TestWhatAPrintTookIsReadWithEachSpoolsFilament(t *testing.T) {
 		"/spools?limit=100&offset=100": `{"spools":[{"id":"s-2","material_uuid":"f-2"}],"total":2,"next":null}`,
 	}}
 
-	uses, ok := spools.New(e, nil).Usage(context.Background(), "j-1")
+	uses, ok := spools.New(e, nil).Usage(context.Background(), spools.Print{JobID: "j-1"})
 	if !ok || len(uses) != 2 {
 		t.Fatalf("the uses read %+v, %v; want the two that took filament", uses, ok)
 	}
@@ -73,7 +73,7 @@ func TestWhatAPrintTookIsReadWithEachSpoolsFilament(t *testing.T) {
 func TestAPrintNothingWasCountedForAsksNoFurther(t *testing.T) {
 	e := &extension{bodies: map[string]string{"/jobs/j-2/usage": `{"job_id":"j-2","grams":0,"spools":[]}`}}
 
-	uses, ok := spools.New(e, nil).Usage(context.Background(), "j-2")
+	uses, ok := spools.New(e, nil).Usage(context.Background(), spools.Print{JobID: "j-2"})
 	if !ok || len(uses) != 0 || len(e.asked) != 1 {
 		t.Fatalf("got %+v, %v after asking %v", uses, ok, e.asked)
 	}
@@ -86,7 +86,7 @@ func TestAnExtensionThatIsNotThereIsNoFailure(t *testing.T) {
 		warned = append(warned, what)
 	})
 
-	if uses, ok := c.Usage(context.Background(), "j-1"); ok || uses != nil {
+	if uses, ok := c.Usage(context.Background(), spools.Print{JobID: "j-1"}); ok || uses != nil {
 		t.Errorf("an absent extension answered %+v, %v", uses, ok)
 	}
 
@@ -138,7 +138,7 @@ func TestTheSpoolsAreReadOnceAMinute(t *testing.T) {
 	}
 
 	for _, job := range []string{"j-1", "j-2", "j-3"} {
-		if uses, ok := c.Usage(context.Background(), job); !ok || len(uses) != 1 || uses[0].MaterialUUID != "f-1" {
+		if uses, ok := c.Usage(context.Background(), spools.Print{JobID: job}); !ok || len(uses) != 1 || uses[0].MaterialUUID != "f-1" {
 			t.Fatalf("the uses of %s read %+v, %v", job, uses, ok)
 		}
 	}
@@ -149,7 +149,7 @@ func TestTheSpoolsAreReadOnceAMinute(t *testing.T) {
 
 	now = now.Add(61 * time.Second)
 
-	if _, ok := c.Usage(context.Background(), "j-4"); !ok || listings() != 2 {
+	if _, ok := c.Usage(context.Background(), spools.Print{JobID: "j-4"}); !ok || listings() != 2 {
 		t.Errorf("a minute later the spools were read %d times in all, want twice", listings())
 	}
 }
@@ -168,7 +168,7 @@ func TestWhatTheSpoolExtensionSaysIsHeldToAShape(t *testing.T) {
 
 	c := spools.New(e, nil)
 
-	uses, ok := c.Usage(context.Background(), "j-1")
+	uses, ok := c.Usage(context.Background(), spools.Print{JobID: "j-1"})
 	if !ok || len(uses) != 1 || uses[0].Tool != "0" || uses[0].ColorRGBA != "" || uses[0].Grams != 10 {
 		t.Errorf("the uses read %+v, %v", uses, ok)
 	}

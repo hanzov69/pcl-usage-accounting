@@ -536,7 +536,11 @@ type counted struct {
 	asked map[string]int
 }
 
-func (c *counted) Usage(_ context.Context, jobID string) ([]spools.Use, bool) {
+func (c *counted) Counts() bool { return true }
+
+func (c *counted) Usage(_ context.Context, print spools.Print) ([]spools.Use, bool) {
+	jobID := print.JobID
+
 	c.asked[jobID]++
 
 	// A print it is still counting answers nothing the first time.
@@ -576,6 +580,7 @@ func TestAPrintTheSpoolExtensionCountedIsEnteredFromItsFigures(t *testing.T) {
 			uses: map[string][]spools.Use{"j1": {{
 				Tool: "0", SpoolID: "s-1", Name: "PETG", Brand: "Polymaker", Material: "PETG",
 				ColorRGBA: "#F8FAF8", Grams: 10, MaterialUUID: "f-1",
+				Source: spools.Source, Measure: usage.SourceSpoolSync,
 			}}},
 			late:  map[string]bool{"j1": true},
 			asked: map[string]int{},
@@ -636,6 +641,147 @@ func TestAPrintTheSpoolExtensionCountedIsEnteredFromItsFigures(t *testing.T) {
 			t.Errorf("the extension was asked %d times, want twice for a print it was still counting", extension.asked["j1"])
 		}
 	})
+}
+
+// naming is an extension that keeps spools and counts nothing: it says
+// which spool was on each tool, and nothing of what a print took.
+type naming struct {
+	uses  []spools.Use
+	asked int
+}
+
+func (n *naming) Usage(context.Context, spools.Print) ([]spools.Use, bool) {
+	n.asked++
+
+	return n.uses, true
+}
+
+func TestASpoolExtensionThatOnlyNamesTheFilamentLeavesTheWeightToThisModule(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		ctx := context.Background()
+		store := ledger.New(db, func() time.Time { return begun.Add(24 * time.Hour) })
+
+		devices := &fleet{devices: map[string]deviceapi.Device{
+			"p1": printer("p1", func(s map[string]json.RawMessage) {
+				for _, id := range []string{"0", "1", "2"} {
+					tool(s, id, connectorapi.MaterialAbbreviation, "PLA")
+					tool(s, id, connectorapi.OdometerE, 0.0)
+					tool(s, id, connectorapi.OdometerID, 1)
+				}
+			}),
+		}}
+
+		// The first counted tool 0. The second names tools 0, 1 and one the
+		// print never fed, and is heard only for tool 1.
+		first := &counted{
+			uses: map[string][]spools.Use{"j1": {{
+				Tool: "0", SpoolID: "s-1", Brand: "Polymaker", Material: "PETG", Grams: 10,
+				Source: spools.Source, Measure: usage.SourceSpoolSync,
+			}}},
+			asked: map[string]int{},
+		}
+		second := &naming{uses: []spools.Use{
+			{Tool: "0", SpoolID: "9", Brand: "Other", Source: "other"},
+			{Tool: "1", SpoolID: "7", Brand: "Prusament", Name: "Galaxy Black", ColorRGBA: "#101010", MaterialUUID: "m-7", Source: "other"},
+			{Tool: "5", SpoolID: "8", Brand: "Nobody", Source: "other"},
+		}}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		windows := []busapi.Window{
+			{Events: []json.RawMessage{envelope(event.TypeDeviceJobStarted, "p1", event.JobStarted{JobID: "j1", Started: begun})}},
+			{Telemetry: []json.RawMessage{
+				sample("p1", "0", connectorapi.OdometerE, 3000.0), sample("p1", "1", connectorapi.OdometerE, 500.0),
+				sample("p1", "2", connectorapi.OdometerE, 250.0),
+			}},
+			{Events: []json.RawMessage{envelope(event.TypeDeviceJobSettled, "p1", event.JobSettled{
+				JobID: "j1", Started: begun, Ended: begun.Add(time.Hour), Outcome: event.JobFinished, Progress: 100,
+			})}},
+		}
+
+		follower := follow.NewWithSpools(devices,
+			func(_ context.Context, _ busapi.SubscribeParams, onWindow func(busapi.Window) error) error {
+				defer cancel()
+
+				for _, w := range windows {
+					if windowErr := onWindow(w); windowErr != nil {
+						t.Errorf("a window was refused: %v", windowErr)
+					}
+				}
+
+				return nil
+			},
+			store, func() follow.Settings { return follow.Settings{Currency: "USD", Policy: charge.PolicyChargeUser} },
+			nil, nil, first, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).AlsoSpools(nil, second)
+		follower.SetPause(func(context.Context) {})
+		follower.Run(runCtx)
+
+		job, err := store.Job(ctx, "j1")
+		if err != nil || len(job.Lines) != 3 {
+			t.Fatalf("the print reads %+v, %v", job.Lines, err)
+		}
+
+		// What the first said of tool 0 stands.
+		if l := job.Lines[0]; l.Tool != "0" || l.Brand != "Polymaker" || l.SpoolSource != spools.Source || l.Grams != 10 {
+			t.Errorf("the counted line reads %+v", l)
+		}
+
+		// Tool 1 keeps this module's weight and type, and takes the name.
+		named := job.Lines[1]
+		if named.Tool != "1" || named.Source != usage.SourceOdometer || named.MM != 500 || named.Grams != usage.Grams(500, "PLA") ||
+			named.Material != "PLA" || named.Brand != "Prusament" || named.Name != "Galaxy Black" || named.Color != "#101010" ||
+			named.SpoolID != "7" || named.SpoolSource != "other" || named.MaterialUUID != "m-7" {
+			t.Errorf("the named line reads %+v", named)
+		}
+
+		// Tool 2 was spoken for by nobody.
+		if l := job.Lines[2]; l.Tool != "2" || l.Brand != "" || l.SpoolSource != "" || l.Source != usage.SourceOdometer {
+			t.Errorf("the plain line reads %+v", l)
+		}
+
+		// It counts nothing, so its answer is not asked for twice.
+		if second.asked != 1 {
+			t.Errorf("the naming extension was asked %d times, want once", second.asked)
+		}
+	})
+}
+
+func TestWorkForLaterIsDoneAfterItsWaitAndNeverPilesUp(t *testing.T) {
+	t.Parallel()
+
+	follower := follow.New(&fleet{}, nil, nil, nil, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	var held []func(context.Context)
+
+	waits := []time.Duration{}
+	follower.SetLater(func(_ context.Context, wait time.Duration, work func(context.Context)) {
+		waits = append(waits, wait)
+		held = append(held, work)
+	})
+
+	done := 0
+	for range 300 {
+		follower.After(context.Background(), time.Minute, func(context.Context) { done++ })
+	}
+
+	if len(held) != 256 {
+		t.Fatalf("%d pieces of work wait, want 256 and the rest dropped", len(held))
+	}
+
+	for _, work := range held {
+		work(context.Background())
+	}
+
+	if done != 256 || waits[0] != time.Minute {
+		t.Errorf("%d pieces were done after %v", done, waits[0])
+	}
+
+	// What was done no longer counts as waiting.
+	held = nil
+	follower.After(context.Background(), time.Second, func(context.Context) { done++ })
+
+	if len(held) != 1 {
+		t.Error("nothing more is taken after the waiting work was done")
+	}
 }
 
 // flaky is a device door whose every second listing fails. The follower

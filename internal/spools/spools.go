@@ -10,15 +10,12 @@ package spools
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
 	"net/url"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/prusa3d/prusa-connect/sdk/routesapi"
-
+	"github.com/hanzov69/pcl-usage-accounting/internal/partner"
 	"github.com/hanzov69/pcl-usage-accounting/internal/pricing"
 	"github.com/hanzov69/pcl-usage-accounting/internal/usage"
 )
@@ -37,9 +34,19 @@ const (
 	maxPages  = 50
 )
 
-// Use is what one print took off one spool.
+// Print is the print a question is about: the host's id of it and the
+// printer it ran on.
+type Print struct {
+	JobID    string
+	DeviceID string
+}
+
+// Use is what one print took off one spool, or only which spool was on a
+// tool while it ran.
 type Use struct {
-	// Tool is the tool's id, such as 0, or 1.2 for a slot.
+	// Tool is the tool's id, such as 0, or 1.2 for a slot. An extension
+	// that cannot say which tool leaves it empty, and the use then counts
+	// for a print with one tool.
 	Tool string `json:"tool"`
 	// SpoolID is the spool, by the extension's id.
 	SpoolID string `json:"spool_id"`
@@ -50,11 +57,17 @@ type Use struct {
 	Material string `json:"material"`
 	// ColorRGBA is the filament's color as #RRGGBB. The extension passes no
 	// name for it.
-	ColorRGBA string  `json:"color_rgba"`
-	Grams     float64 `json:"grams"`
+	ColorRGBA string `json:"color_rgba"`
+	// Grams is what the extension counted. Zero is an extension that names
+	// the filament and counts nothing: the weight is then this module's own.
+	Grams float64 `json:"grams"`
 	// MaterialUUID is the filament's id, read from the spool. It is empty
 	// for a spool deleted since.
 	MaterialUUID string `json:"-"`
+	// Source is the extension that said so, as a line and a price rule name
+	// it, and Measure how a line it counted says where its weight is from.
+	Source  string       `json:"-"`
+	Measure usage.Source `json:"-"`
 }
 
 // Filament is one filament the extension holds.
@@ -67,9 +80,7 @@ type Filament struct {
 }
 
 // Caller makes a call to another module, as routesapi.Client does.
-type Caller interface {
-	Call(ctx context.Context, params routesapi.CallParams) (routesapi.Response, error)
-}
+type Caller = partner.Caller
 
 // spoolsKept is how long the list of spools is used before it is read
 // again. A farm ends many prints in a minute and its spools change far less
@@ -78,9 +89,8 @@ const spoolsKept = time.Minute
 
 // Client asks the spool extension through the host, as this module itself.
 type Client struct {
-	caller Caller
-	warn   func(ctx context.Context, what, why string)
-	now    func() time.Time
+	asks *partner.Client
+	now  func() time.Time
 
 	mu sync.Mutex
 	// filamentOf is the filament id of every spool, as last read in full, and
@@ -92,12 +102,15 @@ type Client struct {
 // New returns a client. warn is told of a failure that is not simply the
 // extension not being installed, and may be nil.
 func New(caller Caller, warn func(ctx context.Context, what, why string)) *Client {
-	if warn == nil {
-		warn = func(context.Context, string, string) {}
-	}
-
-	return &Client{caller: caller, warn: warn, now: time.Now}
+	return &Client{asks: partner.New(caller, Module, "the spool extension", warn), now: time.Now}
 }
+
+// Source is how a line and a price rule name this extension.
+func (c *Client) Source() string { return Source }
+
+// Counts says this extension counts what a print took by itself, a moment
+// after the print ends, so an empty answer is worth asking for once more.
+func (c *Client) Counts() bool { return true }
 
 // SetClock replaces the clock the kept list of spools is aged by, for a test
 // that should not wait.
@@ -107,42 +120,19 @@ func (c *Client) SetClock(now func() time.Time) { c.now = now }
 // extension is not installed, not running or not approved, which is no
 // failure, and when it answered something this module cannot read.
 func (c *Client) get(ctx context.Context, path, query string, v any) bool {
-	answered, err := c.caller.Call(ctx, routesapi.CallParams{
-		Module: Module, Method: http.MethodGet, Path: path, Query: query,
-	})
-	if err != nil {
-		// The extension is optional, so its absence is said quietly, once
-		// per question, and never stops a print being entered.
-		c.warn(ctx, path, err.Error())
-
-		return false
-	}
-
-	if answered.Status != http.StatusOK {
-		c.warn(ctx, path, "the spool extension answered HTTP "+strconv.Itoa(answered.Status))
-
-		return false
-	}
-
-	if err = json.Unmarshal(answered.Body, v); err != nil {
-		c.warn(ctx, path, "the spool extension's answer is not JSON")
-
-		return false
-	}
-
-	return true
+	return c.asks.Get(ctx, path, query, v)
 }
 
 // Usage answers what a print took off each spool, tool by tool, each with
 // its filament's id. It answers false when the extension could not be asked,
 // and no uses when it counted nothing for the print: no spool was on the
 // tools, or it has not finished counting yet.
-func (c *Client) Usage(ctx context.Context, jobID string) ([]Use, bool) {
+func (c *Client) Usage(ctx context.Context, print Print) ([]Use, bool) {
 	var body struct {
 		Spools []Use `json:"spools"`
 	}
 
-	if !c.get(ctx, "/jobs/"+url.PathEscape(jobID)+"/usage", "", &body) {
+	if !c.get(ctx, "/jobs/"+url.PathEscape(print.JobID)+"/usage", "", &body) {
 		return nil, false
 	}
 
@@ -160,6 +150,8 @@ func (c *Client) Usage(ctx context.Context, jobID string) ([]Use, bool) {
 		if !pricing.ValidColor(u.ColorRGBA) {
 			u.ColorRGBA = ""
 		}
+
+		u.Source, u.Measure = Source, usage.SourceSpoolSync
 
 		uses = append(uses, u)
 	}

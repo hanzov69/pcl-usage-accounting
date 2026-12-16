@@ -748,12 +748,23 @@ func TestAPersonSeesTheirOwnPrintsAndAnAdministratorSeesAll(t *testing.T) {
 // held is the spool extension's filaments.
 type held struct{ there bool }
 
+func (h held) Source() string { return spools.Source }
+
 func (h held) Filaments(context.Context) ([]spools.Filament, bool) {
 	if !h.there {
 		return nil, false
 	}
 
 	return []spools.Filament{{UUID: "f-1", Brand: "Polymaker", Name: "PETG", Type: "PETG", ColorRGBA: "#F8FAF8"}}, true
+}
+
+// shelf is another extension that keeps spools.
+type shelf struct{}
+
+func (shelf) Source() string { return "shelf" }
+
+func (shelf) Filaments(context.Context) ([]spools.Filament, bool) {
+	return []spools.Filament{{UUID: "f-9", Brand: "Prusament", Name: "PLA", Type: "PLA"}}, true
 }
 
 func TestAPriceIsWrittenForAFilamentTheSpoolExtensionHolds(t *testing.T) {
@@ -784,6 +795,18 @@ func TestAPriceIsWrittenForAFilamentTheSpoolExtensionHolds(t *testing.T) {
 
 		if !listing.Available || listing.Source != "spool-sync" || len(listing.Filaments) != 1 || listing.Filaments[0].Color != "#F8FAF8" {
 			t.Fatalf("the filaments read %+v", listing)
+		}
+
+		// Where the first extension is not there, the next one that keeps
+		// spools is listed, under its own name.
+		next := routes.New(store, fleet{}, nil, func() follow.Settings { return follow.Settings{Currency: "EUR"} }, nil, nil,
+			slog.New(slog.NewTextHandler(io.Discard, nil))).WithFilaments(held{}, nil, shelf{})
+		next.PrincipalFrom(principal)
+
+		call(t, next, http.MethodGet, "/filaments", "", &listing)
+
+		if !listing.Available || listing.Source != "shelf" || len(listing.Filaments) != 1 || listing.Filaments[0].UUID != "f-9" {
+			t.Fatalf("the next extension's filaments read %+v", listing)
 		}
 
 		var rule struct {

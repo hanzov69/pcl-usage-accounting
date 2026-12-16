@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prusa3d/prusa-connect/sdk/busapi"
@@ -62,11 +63,23 @@ type Files interface {
 	Stat(ctx context.Context, params storageapi.StatParams) (storageapi.FileInfo, error)
 }
 
-// Spools asks the spool extension what a print took off each spool, as
-// spools.Client does.
+// Spools asks an extension that keeps spools what a print took off each
+// spool, or which spool was on each tool, as spools.Client does. It answers
+// false when the extension could not be asked.
 type Spools interface {
-	Usage(ctx context.Context, jobID string) ([]spools.Use, bool)
+	Usage(ctx context.Context, print spools.Print) ([]spools.Use, bool)
 }
+
+// counting is a spool extension that counts a print by itself a moment after
+// the print ends. An empty answer of such a one is asked for once more.
+type counting interface {
+	Counts() bool
+}
+
+// maxLater is how many pieces of work may wait to be done later at once. A
+// farm ends far fewer prints than this within the longest wait, and what does
+// not fit is dropped: every such piece only adds to a print already entered.
+const maxLater = 256
 
 // spoolWait is how long the spool extension is given to finish counting a
 // print it has answered nothing for yet, before it is asked once more.
@@ -110,9 +123,16 @@ type Follower struct {
 	settings  func() Settings
 	groups    groups.Lookup
 	files     Files
-	spools    Spools
+	// spools are the extensions that keep spools, the most trusted first.
+	// What one says of a tool is not asked of the next.
+	spools []Spools
 	// pause waits between the two questions put to the spool extension.
 	pause func(context.Context)
+	// later does work after a wait, off the event stream: what another
+	// extension only knows a while after a print ends. waiting counts what
+	// has not been done yet.
+	later   func(ctx context.Context, wait time.Duration, work func(context.Context))
+	waiting atomic.Int64
 	// wait waits before the stream is subscribed to again.
 	wait   func(context.Context, time.Duration)
 	notify func(context.Context, Recorded)
@@ -155,9 +175,23 @@ func NewWithSpools(devices Devices, subscribe Subscribe, store *ledger.Store, se
 		groupOf = groups.None
 	}
 
+	var asked []Spools
+	if spoolsOf != nil {
+		asked = append(asked, spoolsOf)
+	}
+
 	return &Follower{
 		devices: devices, subscribe: subscribe, store: store, settings: settings, groups: groupOf, files: files,
-		spools: spoolsOf,
+		spools: asked,
+		later: func(ctx context.Context, wait time.Duration, work func(context.Context)) {
+			go func() {
+				select {
+				case <-ctx.Done():
+				case <-time.After(wait):
+					work(ctx)
+				}
+			}()
+		},
 		pause: func(ctx context.Context) {
 			select {
 			case <-ctx.Done():
@@ -771,7 +805,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 
 	var lines []ledger.PricedLine
 
-	for _, priced := range f.linesOf(ctx, data.JobID, usage.Resolve(print)) {
+	for _, priced := range f.linesOf(ctx, spools.Print{JobID: data.JobID, DeviceID: deviceID}, usage.Resolve(print)) {
 		rule, ok := pricing.Resolve(book, pricing.Material{
 			MaterialUUID: priced.MaterialUUID, Type: priced.Material,
 			Brand: priced.Brand, Name: priced.Name, Color: priced.Color,
@@ -864,46 +898,93 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 // extension, for a test that should not sleep.
 func (f *Follower) SetPause(pause func(context.Context)) { f.pause = pause }
 
-// linesOf answers the lines a print is entered with. Where the spool
-// extension counted what a tool took off a spool, the line is its: the
-// weight, the spool and the filament the spool is of, all copied here so the
-// line reads the same after the spool or the extension is gone. A tool it
-// counted nothing for keeps the line this module measured.
-func (f *Follower) linesOf(ctx context.Context, jobID string, measured []usage.Line) []ledger.PricedLine {
-	var uses []spools.Use
-
-	if f.spools != nil {
-		var asked bool
-
-		// It may still be counting a print that has only just ended, so an
-		// empty answer is asked for once more after a moment.
-		if uses, asked = f.spools.Usage(ctx, jobID); asked && len(uses) == 0 {
-			f.pause(ctx)
-
-			uses, _ = f.spools.Usage(ctx, jobID)
+// AlsoSpools adds extensions that keep spools, asked after those already
+// there and only about the tools none of them spoke for. A nil one is left
+// out. It is called before Run.
+func (f *Follower) AlsoSpools(more ...Spools) *Follower {
+	for _, s := range more {
+		if s != nil {
+			f.spools = append(f.spools, s)
 		}
 	}
 
+	return f
+}
+
+// SetLater replaces how work is done after a wait, for a test that does it
+// at once or when it chooses.
+func (f *Follower) SetLater(later func(ctx context.Context, wait time.Duration, work func(context.Context))) {
+	f.later = later
+}
+
+// After does work once wait has passed, off the event stream, and drops it
+// when too much is waiting already. The work is given a context of its own
+// that ends with ctx, so the stream is never held up by another extension.
+func (f *Follower) After(ctx context.Context, wait time.Duration, work func(context.Context)) {
+	if f.waiting.Add(1) > maxLater {
+		f.waiting.Add(-1)
+		f.log.WarnContext(ctx, "too much work is waiting on other extensions, so one piece was dropped")
+
+		return
+	}
+
+	f.later(context.WithoutCancel(ctx), wait, func(ctx context.Context) {
+		defer f.waiting.Add(-1)
+
+		work(ctx)
+	})
+}
+
+// linesOf answers the lines a print is entered with. Where an extension
+// that keeps spools counted what a tool took off a spool, the line is its:
+// the weight, the spool and the filament the spool is of, all copied here so
+// the line reads the same after the spool or the extension is gone. Where it
+// only says which spool was on the tool, the line keeps the weight this
+// module measured and takes the filament's name. A tool none of them spoke
+// for keeps the line this module measured, as it is.
+func (f *Follower) linesOf(ctx context.Context, print spools.Print, measured []usage.Line) []ledger.PricedLine {
 	byTool := map[string]usage.Line{}
 	for _, l := range measured {
 		byTool[l.Tool] = l
 	}
 
 	counted := map[string]bool{}
-	lines := make([]ledger.PricedLine, 0, len(measured)+len(uses))
+	lines := make([]ledger.PricedLine, 0, len(measured))
 
-	for _, u := range uses {
-		counted[u.Tool] = true
+	for _, asked := range f.spools {
+		for _, u := range f.usesOf(ctx, asked, print) {
+			// An extension that cannot say which tool speaks for the one
+			// tool of a print that used one.
+			if u.Tool == "" && len(measured) == 1 {
+				u.Tool = measured[0].Tool
+			}
 
-		lines = append(lines, ledger.PricedLine{
-			Line: usage.Line{
+			own, weighed := byTool[u.Tool]
+			if counted[u.Tool] || (u.Grams <= 0 && !weighed) {
+				continue
+			}
+
+			counted[u.Tool] = true
+
+			line := usage.Line{
 				Tool: u.Tool, Material: u.Material, MaterialUUID: u.MaterialUUID,
-				// The extension counts grams. The millimetres are this
-				// module's own reading of the same tool, where it has one.
-				MM: byTool[u.Tool].MM, Grams: u.Grams, Source: usage.SourceSpoolSync,
-			},
-			Brand: u.Brand, Name: u.Name, Color: u.ColorRGBA, SpoolID: u.SpoolID, SpoolSource: spools.Source,
-		})
+				// The millimetres are this module's own reading of the same
+				// tool, where it has one.
+				MM: own.MM, Grams: u.Grams, Source: u.Measure,
+			}
+
+			if u.Grams <= 0 {
+				line.Grams, line.Source = own.Grams, own.Source
+
+				if line.Material == "" {
+					line.Material = own.Material
+				}
+			}
+
+			lines = append(lines, ledger.PricedLine{
+				Line: line, Brand: u.Brand, Name: u.Name, Color: u.ColorRGBA, SpoolID: u.SpoolID, SpoolSource: u.Source,
+			})
+		}
 	}
 
 	for _, l := range measured {
@@ -915,6 +996,24 @@ func (f *Follower) linesOf(ctx context.Context, jobID string, measured []usage.L
 	slices.SortStableFunc(lines, func(a, b ledger.PricedLine) int { return strings.Compare(a.Tool, b.Tool) })
 
 	return lines
+}
+
+// usesOf asks one extension about a print. One that counts by itself may
+// still be counting a print that has only just ended, so its empty answer is
+// asked for once more after a moment.
+func (f *Follower) usesOf(ctx context.Context, asked Spools, print spools.Print) []spools.Use {
+	uses, answered := asked.Usage(ctx, print)
+	if !answered || len(uses) > 0 {
+		return uses
+	}
+
+	if late, ok := asked.(counting); ok && late.Counts() {
+		f.pause(ctx)
+
+		uses, _ = asked.Usage(ctx, print)
+	}
+
+	return uses
 }
 
 // printer answers a printer as last read, reading it from the host when the
