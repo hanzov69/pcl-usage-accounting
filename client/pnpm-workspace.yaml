@@ -11,4 +11,6 @@ enableGlobalVirtualStore: false
 # checkout in ../.core (see CORE_REF in the Makefile). Delete this block then.
 overrides:
   '@prusa/connect': 'link:../.core/packages/typescript'
+  # Build tools only: the version the generator asks for has an advisory.
+  js-yaml: 4.3.3
 autoInstallPeers: false
