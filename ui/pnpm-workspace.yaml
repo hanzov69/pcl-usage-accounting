@@ -27,8 +27,8 @@ overrides:
   '@prusa/frontend-standards': 'file:../.core/packages/standards'
   # Lint tooling only, never in the bundle: patched releases of two packages
   # ESLint brings in, until ESLint asks for them itself.
-  'cross-spawn': '7.1.0'
-  'minimatch': '11.0.8'
+  'cross-spawn': '7.1.1'
+  'minimatch': '11.0.25'
 
 # Nothing publishes the packages to the public registry yet. Left on, pnpm
 # would try to fetch @prusa/connect from there and the install would fail.
