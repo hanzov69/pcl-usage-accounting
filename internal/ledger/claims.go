@@ -51,8 +51,15 @@ func (s *Store) Claimable(j Job) bool {
 		return false
 	}
 
-	return j.Attribution != charge.SourceManual &&
-		(j.Attribution != charge.SourceAudit || !charge.IsPerson(j.Subject))
+	return claimable(j.Attribution, j.Subject)
+}
+
+// claimable says a print attributed this way is one a program may still
+// name the person of: not one an operator chose, nor a person the audit
+// trail named.
+func claimable(attribution charge.Source, subject string) bool {
+	return attribution != charge.SourceManual &&
+		(attribution != charge.SourceAudit || !charge.IsPerson(subject))
 }
 
 // ErrTooManyClaims reports that MaxClaims claims already wait.
@@ -106,7 +113,7 @@ func (s *Store) PutClaim(ctx context.Context, kind ClaimKind, key, subject, by s
 	return nil
 }
 
-// TakeClaim answers who a print was claimed for by the caller that started
+// ReadClaim answers who a print was claimed for by the caller that started
 // it, and empty when it made no claim. startedBy is who the audit trail says
 // started the print. Nobody else's claim is read, and a print the audit
 // trail names nobody for can be claimed by nobody.
@@ -116,10 +123,13 @@ func (s *Store) PutClaim(ctx context.Context, kind ClaimKind, key, subject, by s
 // it was made before the print ended and not long before it began, so a
 // claim whose print never started is not given to a later one. The claim
 // answered is used up.
-func (s *Store) TakeClaim(ctx context.Context, jobID, commandID, deviceID, startedBy string, started, ended time.Time,
-) (string, error) {
+//
+// The claim stays until used is called, which is once the print is entered:
+// a print whose entering failed is entered again with its claim.
+func (s *Store) ReadClaim(ctx context.Context, jobID, commandID, deviceID, startedBy string, started, ended time.Time,
+) (subject string, used func(context.Context) error, err error) {
 	if startedBy == "" {
-		return "", nil
+		return "", func(context.Context) error { return nil }, nil
 	}
 
 	keys := []struct {
@@ -143,7 +153,7 @@ func (s *Store) TakeClaim(ctx context.Context, jobID, commandID, deviceID, start
 		}
 
 		if err != nil {
-			return "", fmt.Errorf("read the claim on %s %s: %w", k.kind, k.key, err)
+			return "", nil, fmt.Errorf("read the claim on %s %s: %w", k.kind, k.key, err)
 		}
 
 		if k.kind == ClaimDevice {
@@ -153,16 +163,31 @@ func (s *Store) TakeClaim(ctx context.Context, jobID, commandID, deviceID, start
 			}
 		}
 
-		if _, err = s.db.ExecContext(ctx,
-			`DELETE FROM claims WHERE kind = $1 AND key = $2 AND claimed_by = $3`,
-			string(k.kind), k.key, startedBy); err != nil {
-			return "", fmt.Errorf("use the claim on %s %s: %w", k.kind, k.key, err)
+		used := func(ctx context.Context) error {
+			if _, err := s.db.ExecContext(ctx,
+				`DELETE FROM claims WHERE kind = $1 AND key = $2 AND claimed_by = $3`,
+				string(k.kind), k.key, startedBy); err != nil {
+				return fmt.Errorf("use the claim on %s %s: %w", k.kind, k.key, err)
+			}
+
+			return nil
 		}
 
-		return subject, nil
+		return subject, used, nil
 	}
 
-	return "", nil
+	return "", func(context.Context) error { return nil }, nil
+}
+
+// TakeClaim reads a print's claim as ReadClaim does and uses it up at once.
+func (s *Store) TakeClaim(ctx context.Context, jobID, commandID, deviceID, startedBy string, started, ended time.Time,
+) (string, error) {
+	subject, used, err := s.ReadClaim(ctx, jobID, commandID, deviceID, startedBy, started, ended)
+	if err != nil {
+		return "", err
+	}
+
+	return subject, used(ctx)
 }
 
 // SettledJobByCommand answers the settled print a command started, and false

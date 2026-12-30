@@ -88,8 +88,10 @@ func (c *Client) QueuedBy(ctx context.Context, deviceID, jobID, commandID string
 		History []entry `json:"history"`
 	}
 
+	// Half an answer is none: the entry of a print that just ended is in
+	// the history, so the queue has not said the print is not its own.
 	if !c.asks.Get(ctx, printer+"/history", "", &ended) {
-		return "", false, true
+		return "", false, false
 	}
 
 	who, _ := owner(ended.History, jobID, commandID)

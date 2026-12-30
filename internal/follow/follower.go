@@ -596,6 +596,9 @@ func (f *Follower) estimate(ctx context.Context, deviceID string, data event.Tra
 			continue
 		}
 
+		// A file may say anything. A length or weight below nothing is none.
+		filament.FilamentMM, filament.FilamentG = max(filament.FilamentMM, 0), max(filament.FilamentG, 0)
+
 		estimates = append(estimates, ledger.FileEstimate{
 			Index: filament.Index, Material: filament.Material, MM: filament.FilamentMM, Grams: filament.FilamentG,
 		})
@@ -906,7 +909,14 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 
 	var lines []ledger.PricedLine
 
-	for _, priced := range f.linesOf(ctx, spools.Print{JobID: data.JobID, DeviceID: deviceID}, usage.Resolve(print)) {
+	// Every question to another extension as this print is entered shares
+	// one allowance of time. Past it the extension reads as not there, and
+	// the print is entered from what this module measured, so one that
+	// answers slowly does not hold up the prints of every printer.
+	asking, asked := context.WithTimeout(ctx, askWithin)
+	defer asked()
+
+	for _, priced := range f.linesOf(asking, spools.Print{JobID: data.JobID, DeviceID: deviceID}, usage.Resolve(print)) {
 		rule, ok := pricing.Resolve(book, pricing.Material{
 			MaterialUUID: priced.MaterialUUID, Source: priced.SpoolSource, Type: priced.Material,
 			Brand: priced.Brand, Name: priced.Name, Color: priced.Color,
@@ -941,7 +951,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 
 	// Only the claim of whoever started the print is read: a queue says who
 	// its own prints are for, and nobody else's.
-	claimed, err := f.store.TakeClaim(ctx, data.JobID, commandID, deviceID, audit, data.Started, data.Ended)
+	claimed, claimUsed, err := f.store.ReadClaim(ctx, data.JobID, commandID, deviceID, audit, data.Started, data.Ended)
 	if err != nil {
 		return err
 	}
@@ -960,7 +970,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	default:
 		var asked bool
 
-		claimed, asked = f.queuedBy(ctx, deviceID, data.JobID, commandID)
+		claimed, asked = f.queuedBy(asking, deviceID, data.JobID, commandID)
 
 		// The queue said who at the start and cannot be asked now, while
 		// it restarts for one: what it said then stands.
@@ -984,7 +994,7 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	// by group does not change when they move.
 	var group groups.Group
 	if charge.IsPerson(subject) {
-		group = f.groups(ctx, subject)
+		group = f.groups(asking, subject)
 	}
 
 	var printing *int64
@@ -1007,8 +1017,18 @@ func (f *Follower) settled(ctx context.Context, deviceID string, data event.JobS
 	delete(f.saved, deviceID)
 	f.mu.Unlock()
 
-	if err != nil || !entered {
+	if err != nil {
 		return err
+	}
+
+	// The claim is used up only now: a print that could not be entered is
+	// entered again when its event is read again, and still has its claim.
+	if usedErr := claimUsed(ctx); usedErr != nil {
+		f.log.WarnContext(ctx, "a used claim could not be removed", "job", data.JobID, "error", usedErr)
+	}
+
+	if !entered {
+		return nil
 	}
 
 	// A person another extension claimed the print for is listed from now
@@ -1178,13 +1198,17 @@ func (f *Follower) SetLater(later func(ctx context.Context, wait time.Duration, 
 	f.later = later
 }
 
+// askWithin is the longest the other extensions together may take to answer
+// as one print is entered.
+const askWithin = 45 * time.Second
+
 // laterWithin is the longest one piece of work for later may take, so
 // another extension that never answers does not hold its place for ever.
 const laterWithin = 2 * time.Minute
 
 // After does work once wait has passed, off the event stream, and drops it
 // when too much is waiting already. The work ends when the follower is
-// stopped, so none of it writes to a ledger that was closed, and is given
+// stopped, and a piece still running as the ledger is closed fails without writing half of anything. It is given
 // laterWithin to finish.
 func (f *Follower) After(ctx context.Context, wait time.Duration, work func(context.Context)) {
 	// The context of one event ends with that event. The follower's own

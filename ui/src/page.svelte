@@ -66,6 +66,8 @@
   const VIEWS = ['summary', 'prints', 'prices', 'printers'] as const;
   const DIMENSIONS = ['person', 'group', 'printer', 'material'] as const;
   const PAGE = 50;
+  /** The most prints the routes answer at once. */
+  const MOST = 500;
   /** The select value that stands for nobody. A select takes no empty value. */
   const NOBODY = '-';
 
@@ -83,7 +85,21 @@
   let rules = $state.raw<readonly Rule[] | undefined>(undefined);
   let printers = $state.raw<readonly Printer[] | undefined>(undefined);
   let fault = $state.raw<unknown>(undefined);
+  /**
+   * How many reads and writes are under way. It is no state of the page: an
+   * effect that starts a read would otherwise follow the count it changes.
+   */
+  let under = 0;
   let busy = $state(false);
+  /** The turn of the newest read of the view: an older one that answers late is dropped. */
+  let turn = 0;
+  /**
+   * The summary by person, which the figures above the table are added up
+   * from whatever the table is grouped by: a print is in it exactly once.
+   */
+  let whole = $state.raw<readonly SummaryRow[] | undefined>(undefined);
+  /** What the rows shown are grouped by, which lags the choice while a read is under way. */
+  let rowsBy = $state<Dimension>('person');
 
   /** A price being written: for a filament picked from the spool extension, or by name. */
   const NO_PRICE = {
@@ -117,7 +133,7 @@
       : VIEWS.filter((item) => item === 'summary' || item === 'prints'),
   );
   const totals = $derived(
-    (rows ?? []).reduce(
+    (whole ?? rows ?? []).reduce(
       (sum, row) => ({
         // What the filament cost and the electricity that counts.
         cost: sum.cost + row.total_cost_micros,
@@ -160,6 +176,7 @@
 
   /** Runs one read or write. A refusal is kept and shown above the view. */
   const run = async (work: () => Promise<void>): Promise<void> => {
+    under += 1;
     busy = true;
     fault = undefined;
     try {
@@ -167,7 +184,8 @@
     } catch (thrown) {
       if (!host.signal.aborted) fault = thrown;
     } finally {
-      busy = false;
+      under -= 1;
+      busy = under > 0;
     }
   };
 
@@ -175,17 +193,32 @@
     status = await ledger.status();
   };
 
-  const readView = async (): Promise<void> => {
+  /**
+   * Reads what the view shows. `keep` reads as many prints as are listed
+   * already, so a change to one far down the list leaves it in place.
+   */
+  const readView = async (keep = false): Promise<void> => {
     const range = lastDays(days);
+    const mine = ++turn;
     if (view === 'summary') {
-      rows = (await ledger.summary(by, range)).rows;
+      const grouped = by;
+      const [shown, people] = await Promise.all([
+        ledger.summary(grouped, range),
+        grouped === 'person' ? undefined : ledger.summary('person', range),
+      ]);
+      if (mine !== turn) return;
+      rows = shown.rows;
+      whole = (people ?? shown).rows;
+      rowsBy = grouped;
     } else if (view === 'prints') {
       // The price book too: its products are what a print's filament can
       // be named as.
+      const listed = keep ? (jobs?.length ?? 0) : 0;
       const [page, book] = await Promise.all([
-        ledger.jobs(range, 0, PAGE),
+        ledger.jobs(range, 0, Math.min(Math.max(PAGE, listed), MOST)),
         ledger.prices(),
       ]);
+      if (mine !== turn) return;
       jobs = page.jobs;
       total = page.total;
       rules = book.rules;
@@ -194,11 +227,14 @@
         ledger.prices(),
         ledger.filaments(),
       ]);
+      if (mine !== turn) return;
       rules = book.rules;
       held = kept.filaments;
       heldIn = kept.sources;
     } else {
-      printers = (await ledger.printers()).printers;
+      const read = (await ledger.printers()).printers;
+      if (mine !== turn) return;
+      printers = read;
     }
   };
 
@@ -214,20 +250,26 @@
   // the period and the grouping before its first await, so the effect follows
   // all three.
   $effect(() => {
-    void run(readView);
+    void run(() => readView());
   });
 
   /** One write, then the view and the status again. */
   const write = (work: () => Promise<unknown>): Promise<void> =>
     run(async () => {
       await work();
-      await Promise.all([readView(), readStatus()]);
+      await Promise.all([readView(true), readStatus()]);
     });
 
   const more = (): Promise<void> =>
     run(async () => {
       const page = await ledger.jobs(lastDays(days), jobs?.length ?? 0, PAGE);
-      jobs = [...(jobs ?? []), ...page.jobs];
+      // A print that started or ended since the last page moved the rest
+      // along by one, so a print already listed may come again.
+      const listed = new Set((jobs ?? []).map((job) => job.job_id));
+      jobs = [
+        ...(jobs ?? []),
+        ...page.jobs.filter((job) => !listed.has(job.job_id)),
+      ];
       total = page.total;
     });
 
@@ -270,14 +312,14 @@
   };
 
   const groupLabel = (row: SummaryRow): string => {
-    if (by === 'person') return who(row.key);
-    if (by === 'group') {
+    if (rowsBy === 'person') return who(row.key);
+    if (rowsBy === 'group') {
       if (row.key === '') return t('usage-accounting.who.noGroup');
       if (row.key === OVERHEAD) return t('usage-accounting.who.overhead');
 
       return row.key;
     }
-    if (by === 'printer') return row.label ?? row.key;
+    if (rowsBy === 'printer') return row.label ?? row.key;
 
     return row.key || t('usage-accounting.material.unknown');
   };
@@ -466,8 +508,8 @@
       return;
     }
 
-    await write(() =>
-      ledger.addPrice({
+    await write(async () => {
+      const made = await ledger.addPrice({
         note,
         material_uuid: rule.material_uuid ?? '',
         filament_source: rule.filament_source ?? '',
@@ -476,8 +518,13 @@
         name: rule.name ?? '',
         color: rule.color ?? '',
         micros_per_kg: micros,
-      }),
-    );
+      });
+      // A new price takes the note of the one it replaces unless it is
+      // given one, so a note that was cleared is cleared on its own.
+      if (note === '' && (rule.note ?? '') !== '') {
+        await ledger.notePrice(made.id, '');
+      }
+    });
     if (fault === undefined) editing = undefined;
   };
 
@@ -615,19 +662,21 @@
   </ToggleGroup>
 
   {#if status}
-    {#if status.price_rules === 0}
+    {#if status.price_rules === 0 && admin}
       <Banner tone="warning">{t('usage-accounting.setup.noPrices')}</Banner>
     {:else if status.unpriced_grams > 0}
       <Banner tone="warning">
         {t('usage-accounting.setup.unpriced', {
           weight: weight(status.unpriced_grams),
         })}
-        <Button
-          variant="link"
-          disabled={busy}
-          onclick={() => void write(() => ledger.applyPrices())}
-          >{t('usage-accounting.setup.apply')}</Button
-        >
+        {#if admin}
+          <Button
+            variant="link"
+            disabled={busy}
+            onclick={() => void write(() => ledger.applyPrices())}
+            >{t('usage-accounting.setup.apply')}</Button
+          >
+        {/if}
       </Banner>
     {/if}
     {#if status.unpriced_types.length > 0}
@@ -1159,7 +1208,7 @@
             class="w-36"
             aria-label={t('usage-accounting.prices.color')}
             placeholder={t('usage-accounting.prices.color')}
-            value={colorName(price.color)}
+            value={price.filament === '' ? price.color : colorName(price.color)}
             oninput={(e: Event) => (price.color = typed(e))}
           />
           <Input
@@ -1273,7 +1322,7 @@
                     </TableCell>
                   {:else}
                     <TableCell class="text-end"
-                      >{money(rule.micros_per_kg, currency)}</TableCell
+                      >{money(rule.micros_per_kg, currency, true)}</TableCell
                     >
                     <TableCell class="text-end whitespace-nowrap">
                       <Button

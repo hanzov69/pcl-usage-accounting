@@ -763,7 +763,16 @@ type Change struct {
 	// reassigned to, which the print takes with them.
 	GroupID   int64
 	GroupName string
+	// Claim makes the change only while no person stands on the print by
+	// the audit trail's word or an operator's. It is looked at in the same
+	// transaction as the change, so an operator's assignment made a moment
+	// before is not written over. ErrNotClaimable answers one that is.
+	Claim bool
 }
+
+// ErrNotClaimable reports that a print's person was named by the audit trail
+// or chosen by an operator, and is not a program's to change.
+var ErrNotClaimable = errors.New("ledger: the print's person is not a program's to change")
 
 // Adjust applies a change to a settled print and records each field it
 // changed, with who changed it. It answers how many fields changed.
@@ -793,6 +802,10 @@ func (s *Store) Adjust(ctx context.Context, jobID, by string, c Change) (int, er
 
 	if !ended.Valid {
 		return 0, ErrNotSettled
+	}
+
+	if c.Claim && !claimable(charge.Source(attribution), subject) {
+		return 0, ErrNotClaimable
 	}
 
 	type edit struct{ field, column, old, next string }

@@ -205,8 +205,8 @@ func (rt *Routes) WithFleet(fleet Fleet) *Routes {
 
 // WithFilaments gives the routes the filaments of the extensions that keep
 // spools, the most trusted first. A price can then be written for one by
-// picking it. The first extension that answers is the one listed: a server
-// keeps its spools in one place.
+// picking it. Every extension that answers is listed, each filament with
+// the extension that keeps it.
 func (rt *Routes) WithFilaments(filaments ...Filaments) *Routes {
 	for _, f := range filaments {
 		if f != nil {
@@ -289,6 +289,13 @@ func (rt *Routes) own(r *http.Request) (string, bool) {
 	who := rt.who(r)
 	if who == "" {
 		return noOne, true
+	}
+
+	// The whole ledger is a person's to see. Another extension reads as a
+	// caller who does not operate the module, whatever an operator granted
+	// its principal.
+	if !strings.HasPrefix(who, personPrefix) {
+		return who, true
 	}
 
 	if rt.access == nil {
@@ -725,10 +732,33 @@ func (rt *Routes) job(w http.ResponseWriter, r *http.Request) {
 
 	changes := make([]changeBody, 0, len(history))
 	for _, h := range history {
-		changes = append(changes, changeBody{At: h.At, By: h.By, Field: h.Field, Old: h.Old, New: h.New, Note: h.Note})
+		c := changeBody{At: h.At, By: h.By, Field: h.Field, Old: h.Old, New: h.New, Note: h.Note}
+
+		// A person who sees only their own prints is told that the print
+		// changed and when, and not who else it was with, who changed it or
+		// what they wrote: /people names nobody else to them either.
+		if restricted {
+			c.Note = ""
+			c.By = ownName(c.By, who)
+
+			if h.Field == "subject" {
+				c.Old, c.New = ownName(c.Old, who), ownName(c.New, who)
+			}
+		}
+
+		changes = append(changes, c)
 	}
 
 	answer(w, http.StatusOK, map[string]any{"job": jobOf(j, rt.settings().EnergyRule()), "adjustments": changes})
+}
+
+// ownName answers a name only where it is the caller's own.
+func ownName(name, who string) string {
+	if name == who {
+		return name
+	}
+
+	return ""
 }
 
 // shown says the caller may see the print a change names, and answers the
@@ -977,10 +1007,19 @@ func (rt *Routes) claim(w http.ResponseWriter, r *http.Request) {
 
 	group := rt.groups(ctx, subject)
 
-	if _, err = rt.store.Adjust(ctx, jobID, by, ledger.Change{
+	_, err = rt.store.Adjust(ctx, jobID, by, ledger.Change{
 		Subject: &subject, As: charge.SourceExtension, Note: "claimed by another extension",
-		GroupID: group.ID, GroupName: group.Name,
-	}); err != nil {
+		GroupID: group.ID, GroupName: group.Name, Claim: true,
+	})
+
+	// An operator assigned the print between the look above and the change.
+	if errors.Is(err, ledger.ErrNotClaimable) {
+		answer(w, http.StatusOK, map[string]any{"applied": false, "pending": false, "job_id": jobID})
+
+		return
+	}
+
+	if err != nil {
 		rt.fail(w, r, err)
 
 		return

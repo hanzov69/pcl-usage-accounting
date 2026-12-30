@@ -99,9 +99,10 @@ func TestAQueueThatCannotSay(t *testing.T) {
 		t.Errorf("a hidden printer answered found %v, asked %v", found, asked)
 	}
 
-	// The history fails after the queue answered: asked, and nobody.
+	// The history fails after the queue answered: half an answer is none,
+	// so what the queue said when the print started stands.
 	half := &held{answers: map[string]string{"/printers/p1": `{"entries":[]}`}, status: map[string]int{"/printers/p1/history": http.StatusServiceUnavailable}}
-	if who, found, asked := queue.New(half, nil).QueuedBy(ctx, "p1", "j-1", ""); who != "" || found || !asked {
+	if who, found, asked := queue.New(half, nil).QueuedBy(ctx, "p1", "j-1", ""); who != "" || found || asked {
 		t.Errorf("a failed history answered %q, %v, %v", who, found, asked)
 	}
 

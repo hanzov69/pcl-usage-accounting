@@ -12,15 +12,14 @@
   "usage-accounting.view.prices": "Prices",
   "usage-accounting.view.printers": "Printers",
   "usage-accounting.export": "Export CSV",
-  "usage-accounting.retry": "Try again",
 
   "usage-accounting.setup.noPrices": "No prices are set yet. Prints are recorded without a cost until you add one under Prices.",
   "usage-accounting.setup.unpriced": "{weight} of recorded filament has no price.",
   "usage-accounting.setup.apply": "Price it now",
   "usage-accounting.setup.missingTypes": "No price covers some recorded filament of these material types: {types}. Add a price for each type alone, so everything of that type gets a cost.",
   "usage-accounting.setup.addTypePrice": "Add a price",
-  "usage-accounting.setup.review": "{n} prints wait for review.",
-  "usage-accounting.setup.unassigned": "{n} prints are attributed to nobody.",
+  "usage-accounting.setup.review": "Prints waiting for review: {n}.",
+  "usage-accounting.setup.unassigned": "Prints attributed to nobody: {n}.",
 
   "usage-accounting.by.label": "Group by",
   "usage-accounting.by.person": "Person",
@@ -62,7 +61,7 @@
   "usage-accounting.groups.refresh": "Apply current groups to prints without one",
   "usage-accounting.material.unknown": "Unknown material",
   "usage-accounting.empty.summary": "No prints ended in this period.",
-  "usage-accounting.empty.prints": "No prints ended in this period.",
+  "usage-accounting.empty.prints": "No prints in this period.",
   "usage-accounting.empty.prices": "The price book is empty.",
   "usage-accounting.empty.printers": "No printers are visible to this extension.",
 
@@ -84,7 +83,6 @@
   "usage-accounting.prints.asReported": "As reported",
   "usage-accounting.prints.queued": "Queued in Print queue",
   "usage-accounting.prints.filamentOf": "Filament of {file}",
-  "usage-accounting.prints.assign": "Assign to",
   "usage-accounting.prints.assignOf": "Assign {file} to a person",
   "usage-accounting.prints.toOverhead": "Charge to overhead",
   "usage-accounting.prints.toPerson": "Charge to person",
@@ -117,6 +115,5 @@
   "usage-accounting.prices.default": "Everything else",
 
   "usage-accounting.printers.note": "A print started at the printer's own screen names nobody. It is attributed to the printer's default owner, or left unassigned when there is none.",
-  "usage-accounting.printers.none": "None",
   "usage-accounting.printers.ownerOf": "Default owner of {name}"
 }

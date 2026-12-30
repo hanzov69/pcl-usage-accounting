@@ -162,7 +162,10 @@ func TestWhatTheSpoolExtensionSaysIsHeldToAShape(t *testing.T) {
 		"/jobs/j-1/usage": `{"spools":[
 			{"tool":"0","spool_id":"s-1","material":"PETG","color_rgba":"red;background:url(//evil)","grams":10},
 			{"tool":"1","spool_id":"s-2","material":"PLA","color_rgba":"#000000","grams":100000.5}]}`,
-		"/spools":    `{"spools":[],"next":null}`,
+		// A filament id is kept on the print's line, so it is cleaned and
+		// cut like every other text: a NUL in one would stop a Postgres
+		// ledger from entering the print.
+		"/spools":    `{"spools":[{"id":"s-1","material_uuid":"f\u0000-1` + strings.Repeat("x", 4000) + `"}],"next":null}`,
 		"/materials": `{"rows":[{"uuid":"f-1","name":"PETG","brand_name":"X","type":"PETG","color_rgba":"=1+1"}],"next":null}`,
 	}}
 
@@ -171,6 +174,10 @@ func TestWhatTheSpoolExtensionSaysIsHeldToAShape(t *testing.T) {
 	uses, ok := c.Usage(context.Background(), spools.Print{JobID: "j-1"})
 	if !ok || len(uses) != 1 || uses[0].Tool != "0" || uses[0].ColorRGBA != "" || uses[0].Grams != 10 {
 		t.Errorf("the uses read %+v, %v", uses, ok)
+	}
+
+	if id := uses[0].MaterialUUID; !strings.HasPrefix(id, "f-1x") || strings.ContainsRune(id, 0) || len(id) > 512 {
+		t.Errorf("the filament id is kept as %d bytes: %.20q", len(id), id)
 	}
 
 	if filaments, _ := c.Filaments(context.Background()); len(filaments) != 1 || filaments[0].ColorRGBA != "" {

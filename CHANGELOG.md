@@ -3,17 +3,21 @@
 What an operator sees change when they upgrade this module, newest release
 first. `version:` in `module.yaml` is the newest heading below.
 
-Write the entry in the same change as the code. One bullet per behaviour a
+Write the entry in the same change as the code. One bullet per behavior a
 person outside this repository can observe: a route, a setting, a screen, a
 refusal. Name the route and the setting key, never a function or a file.
 
-## 0.1.4 - 2026-12-16
+## 0.2.0 - 2026-12-30
 
 Works with four more extensions of the marketplace: Prusa's **Print queue** and **Materials**,
 **Filament hub** and **Connect Power Control**, beside Spool-Sync and Access & Groups as
 before. With any of them installed a print says more: whose it is, which filament it used,
-what its electricity cost. A beta, for the marketplace's beta channel; the stable release
-that follows it is 0.2.0.
+what its electricity cost.
+
+This is the stable release of what 0.1.4 put on the beta channel, after two weeks on a farm
+and a second review. Everything below is new since 0.1.3. What changed since the beta is under
+[Fixed since the 0.1.4 beta](#fixed-since-the-014-beta) and in the second half of
+[Security](#security).
 
 What an upgrade asks, and what it does not:
 
@@ -30,8 +34,9 @@ What an upgrade asks, and what it does not:
 - **One new setting,** `count_electricity`, a switch that is on unless turned off.
 - Tested against Print queue 0.1.5, Materials 0.3.6, Filament hub 0.1.1, Connect Power Control
   0.7.0 and Spool-Sync 0.2.2 on Prusa Connect 0.1.0-beta.3, and on a farm of four printers on
-  0.1.0-beta.4 with Spool-Sync and Access & Groups. Connect Power Control was tested with
-  simulated plugs, not yet with a real one.
+  0.1.0-beta.4 with Spool-Sync, Access & Groups and Connect Power Control 0.7.0 metering real
+  Shelly plugs. There the electricity of each print, the summary and the export agreed with
+  what Connect Power Control recorded, down to a print cancelled after two seconds.
 
 ### Added
 
@@ -150,15 +155,91 @@ What every answer of another extension is held to:
   people and printers as the rest of each answer.
 - The new columns of `GET /export` are written so a spreadsheet reads none of them as a formula.
 
-Known and left as it is: on a server where this extension may not read the audit trail, Print
-queue's word is taken for any print it lists, since nothing else says who started it. Connect
-Power Control is trusted for the electricity of a recent print, within the bounds above.
+Before this release the whole extension was read again, not only what 0.1.4 added: every
+route for what each kind of caller can reach, the following of prints for one lost or entered
+twice, and the page. Nothing was found that lets a person read or change another person's
+prints or costs, and nothing that enters a print twice. What was found and closed:
+
+- **An extension an operator had granted the operator role read the whole ledger.** The server
+  can be told that an extension operates another. Such an extension was then shown everybody's
+  prints by `GET /jobs`, `GET /summary` and `GET /export`. The whole ledger is now a person's
+  to see, and every extension reads as a caller who does not operate this one, whatever it was
+  granted. No extension of the marketplace asks for that role, and it could change nothing.
+- **A print's history named other people to its owner.** `GET /jobs/{id}` answered every change
+  to a print in full to a person who sees only their own: who the print was with before, who
+  reassigned it, and the note they wrote. Such a person is now told that the print changed and
+  when, with their own name where it is theirs, and no other name and no note.
+- **A claim could write over a person assigned a moment before.** `PUT /claims` looked at
+  whether a print could still be claimed, then changed it, in two steps. An assignment made by
+  a person between the two was replaced by the claim. The look is now made with the change.
+- **A filament id of Spool-Sync was kept as sent.** It was the one text of another extension
+  not cleaned and cut. On a Postgres ledger an id with a NUL in it stopped the print from
+  being entered, and with it every print after. It is cleaned and cut like every other, and a
+  page of Spool-Sync's spools is held to the size asked for.
+- **A slow extension held up every printer's prints.** Each question as a print is entered had
+  its own limit and all of them together had none. They now share 45 seconds for one print.
+  Past that the extension reads as not there and the print is entered from this extension's
+  own measurement.
+
+Known and left as it is:
+
+- On a server where this extension may not read the audit trail, Print queue's word is taken
+  for any print it lists, since nothing else says who started it.
+- Connect Power Control is trusted for the electricity of a recent print, within the bounds
+  above.
+- The server lets an extension an operator approved to call this one pass on the name of the
+  person whose request it is serving at that moment, and such a call arrives here as that
+  person's own. So while a person who operates this extension uses another extension's page,
+  that extension can make the changes that person could, and the print's history names the
+  person. This is how the server relays calls and is not this extension's to refuse: approve
+  a call to this extension only for one you trust with it.
+- `PUT /claims` answers `NOT_YOUR_PRINT` for a print or command the ledger holds that the
+  caller did not start, and takes a claim for one it does not hold. A caller can tell from
+  that whether an id exists, and nothing else about it.
+
+### Fixed since the 0.1.4 beta
+
+- **A claim was lost when its print could not be entered at once.** A claim was used up before
+  the print was written, so a print entered on a second attempt, after a restart or a database
+  error, went to the queue or the printer's default owner. A claim is now used up once its
+  print is entered.
+- **A print the queue named at its start lost the person** when the queue answered its waiting
+  entries and failed on its history as the print ended. What it said at the start now stands.
+- **`openapi.json` listed another extension's refusal codes.** `Refusal.code` now lists this
+  extension's own, such as `com.github.aux.hanzov69.pcl-usage-accounting/JOB_NOT_FOUND`, and
+  the typed client follows. The codes sent have not changed.
+- A file whose slicer comments give a length or weight below zero is read as giving none.
+
+On the page:
+
+- **The figures above the summary no longer change with the grouping.** By material a print
+  with two materials was counted twice, one with no filament not at all, and the electricity
+  was missing. They are the same totals now however the table is grouped.
+- **Small amounts are written out.** The electricity of a short print read as $0.00 and is now
+  written to four places, as the export writes it. A price per kilogram is shown as typed, and
+  energy below a tenth of a watt-hour to three places.
+- **Changing a print far down the list keeps the list.** After "Show more", a change to a
+  print reloaded only the first 50. "Show more" no longer lists a print twice when one started
+  or ended meanwhile.
+- **A note cleared while changing a price stays cleared.** It came back with the new price.
+- **A color typed as a number, such as #FF8800, can be typed.** The field emptied itself at
+  the seventh character.
+- Switching the period or the grouping quickly no longer shows the answer to an earlier choice
+  under the later one, and buttons stay disabled until every read under way has finished.
+- A person who sees only their own prints is no longer told to add prices under a view they do
+  not have. "1 prints wait for review" and its like are reworded.
 
 ### Changed
 
 - A server without Access & Groups got a warning in its log at the end of every print, saying
   the person's group could not be read. Like every other optional extension it is now said
   once, as information.
+
+## 0.1.4 - 2026-12-16
+
+The beta of 0.2.0, on the marketplace's beta channel: the work with Print queue, Materials,
+Filament hub and Connect Power Control, described under 0.2.0 above without the fixes listed
+there as made since.
 
 ## 0.1.3 - 2026-12-15
 

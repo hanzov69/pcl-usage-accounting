@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prusa3d/prusa-connect/sdk/accessapi"
 	"github.com/prusa3d/prusa-connect/sdk/routesapi"
 	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
 
@@ -736,6 +738,152 @@ func TestAPageOfTheExportThatWouldNotFitIsRefusedByName(t *testing.T) {
 		rec := call(t, h, http.MethodGet, "/export?limit=100", "", nil)
 		if rec.Code != http.StatusOK || rec.Body.Len() > routesapi.MaxModuleBody {
 			t.Errorf("a page of 100 answered %d with %d bytes", rec.Code, rec.Body.Len())
+		}
+	})
+}
+
+// everybody is a host that says every caller operates the module, another
+// extension too, as an operator could grant one.
+type everybody struct{}
+
+func (everybody) Check(context.Context, accessapi.CheckParams) (accessapi.Decision, error) {
+	return accessapi.Decision{Allowed: true}, nil
+}
+
+// TestAnExtensionGrantedTheModuleStillReadsAsOneWhoDoesNotOperateIt: the
+// whole ledger is a person's to see, whatever the host says of a program.
+func TestAnExtensionGrantedTheModuleStillReadsAsOneWhoDoesNotOperateIt(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		_, store := served(t, db, nil)
+		h := routes.New(store, fleet{{ID: "p1", Name: "Left"}, {ID: "p2", Name: "Right"}}, nil,
+			func() follow.Settings { return follow.Settings{Currency: "EUR"} }, nil, everybody{},
+			slog.New(slog.NewTextHandler(io.Discard, nil)))
+		h.PrincipalFrom(principal)
+
+		var listing struct {
+			Total int `json:"total"`
+		}
+
+		var status struct {
+			SeesAll bool `json:"sees_all"`
+		}
+
+		as(t, h, queue, "/jobs", &listing)
+		as(t, h, queue, "/status", &status)
+
+		if listing.Total != 0 || status.SeesAll {
+			t.Errorf("the extension is shown %d prints, sees all: %v", listing.Total, status.SeesAll)
+		}
+
+		refused(t, as(t, h, queue, "/jobs/a", nil), http.StatusNotFound, "JOB_NOT_FOUND")
+
+		as(t, h, "user:ana", "/jobs", &listing)
+
+		if listing.Total != 2 {
+			t.Errorf("a person the host says operates the module is shown %d prints", listing.Total)
+		}
+	})
+}
+
+// TestAPrintsHistoryNamesNobodyElseToItsOwner: a person who sees only their
+// own prints reads that a print changed, and not who it was with before,
+// who changed it or what they wrote.
+func TestAPrintsHistoryNamesNobodyElseToItsOwner(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		h, store := gated(t, db)
+		ctx := context.Background()
+
+		for _, to := range []string{"user:bo", "user:ana"} {
+			if _, err := store.Adjust(ctx, "a", operator, ledger.Change{Subject: &to, Note: "bo asked"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		type history struct {
+			Adjustments []struct {
+				By, Old, New, Note string
+			} `json:"adjustments"`
+		}
+
+		var hers, whole history
+
+		as(t, h, "user:ana", "/jobs/a", &hers)
+		as(t, h, operator, "/jobs/a", &whole)
+
+		if len(hers.Adjustments) != 2 || len(whole.Adjustments) != 2 {
+			t.Fatalf("ana reads %d changes and the administrator %d", len(hers.Adjustments), len(whole.Adjustments))
+		}
+
+		for _, c := range hers.Adjustments {
+			if c.By != "" || c.Note != "" || strings.Contains(c.Old+c.New, "bo") {
+				t.Errorf("ana is told %+v", c)
+			}
+		}
+
+		if hers.Adjustments[0].Old+hers.Adjustments[0].New+hers.Adjustments[1].Old+hers.Adjustments[1].New != "user:anauser:ana" {
+			t.Errorf("ana's own name is missing from %+v", hers.Adjustments)
+		}
+
+		for _, c := range whole.Adjustments {
+			if c.By != operator || c.Note != "bo asked" {
+				t.Errorf("the administrator is told %+v", c)
+			}
+		}
+	})
+}
+
+// TestAClaimDoesNotWriteOverAPersonChosenAMomentBefore: the look at whether
+// a print may be claimed is made again with the change itself.
+func TestAClaimDoesNotWriteOverAPersonChosenAMomentBefore(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		_, store := gated(t, db)
+		ctx := context.Background()
+		chosen, claimed := "user:ana", "user:bo"
+
+		if _, err := store.Adjust(ctx, "b", operator, ledger.Change{Subject: &chosen}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := store.Adjust(ctx, "b", queue, ledger.Change{Subject: &claimed, As: charge.SourceExtension, Claim: true})
+		if !errors.Is(err, ledger.ErrNotClaimable) {
+			t.Fatalf("the claim answered %v", err)
+		}
+
+		if j, _ := store.Job(ctx, "b"); j.Subject != chosen || j.Attribution != charge.SourceManual {
+			t.Errorf("the print is now %s's by %s", j.Subject, j.Attribution)
+		}
+	})
+}
+
+// TestAClaimOutlivesAPrintThatCouldNotBeEntered: reading a claim leaves it,
+// and it is gone only once the print it named is entered.
+func TestAClaimOutlivesAPrintThatCouldNotBeEntered(t *testing.T) {
+	dbtest.Each(t, func(t *testing.T, db *sql.DB) {
+		_, store := gated(t, db)
+		ctx := context.Background()
+		at := day.Add(24 * time.Hour)
+
+		if err := store.PutClaim(ctx, ledger.ClaimCommand, "cmd-c", "user:ana", queue); err != nil {
+			t.Fatal(err)
+		}
+
+		var used func(context.Context) error
+
+		for range 2 {
+			who, done, err := store.ReadClaim(ctx, "c", "cmd-c", "p1", queue, at.Add(-time.Hour), at)
+			if err != nil || who != "user:ana" {
+				t.Fatalf("the claim reads %q, %v", who, err)
+			}
+
+			used = done
+		}
+
+		if err := used(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		if who, _, err := store.ReadClaim(ctx, "c", "cmd-c", "p1", queue, at.Add(-time.Hour), at); err != nil || who != "" {
+			t.Errorf("a used claim still reads %q, %v", who, err)
 		}
 	})
 }

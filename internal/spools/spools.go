@@ -227,8 +227,12 @@ func (c *Client) readSpools(ctx context.Context) (map[string]string, bool) {
 			return out, false
 		}
 
-		for _, s := range body.Spools {
-			out[s.ID] = s.MaterialUUID
+		// Held to the page asked for, and to the shape of everything else
+		// the extension answers: the id is kept on a print's line.
+		for _, s := range body.Spools[:min(len(body.Spools), pageLimit)] {
+			if id := text(s.ID); id != "" {
+				out[id] = text(s.MaterialUUID)
+			}
 		}
 
 		if body.Next == nil || len(body.Spools) == 0 {

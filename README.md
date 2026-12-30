@@ -11,10 +11,9 @@ Status: on the Prusa Connect marketplace. Install it from the Extensions page of
 Built and tested against Prusa Connect `0.1.0-beta.3` and `0.1.0-beta.4`. To build it yourself,
 see [Trying it](#trying-it).
 
-New in 0.1.4, on the marketplace's beta channel: it works with Prusa's Print queue and
-Materials, Filament hub and Connect Power Control, beside Spool-Sync and Access & Groups. See
-[What it works with](#what-it-works-with). The [changelog](CHANGELOG.md) says what each adds
-and what the release was reviewed for.
+New in 0.2.0: it works with Prusa's Print queue and Materials, Filament hub and Connect Power
+Control, beside Spool-Sync and Access & Groups. See [What it works with](#what-it-works-with).
+The [changelog](CHANGELOG.md) says what each adds and what the release was reviewed for.
 
 ![Usage Accounting: find out who keeps printing Benchys with the good filament](docs/cover.png)
 
@@ -176,7 +175,8 @@ What a print cost is not an operator's to change afterwards:
   administrator only: a person who may configure the extensions. Anybody else is refused with
   `PRICED_LINE`.
 - Every such change is kept with the print: who made it, when, the filament before and after,
-  and the cost before and after. `GET /jobs/{id}` answers them. The page does not show them yet.
+  and the cost before and after. `GET /jobs/{id}` answers them, without the names and notes of
+  other people to a person who sees only their own prints. The page does not show them.
 
 ## Who sees what
 
@@ -202,7 +202,10 @@ What a print cost is not an operator's to change afterwards:
   every change but `PUT /claims` is refused to it, and a claim counts only for a print the
   server's audit trail says that same extension started. What it reads is narrowed as for a
   person who does not operate the extension, to the prints attributed to the extension itself
-  on printers the server shows it.
+  on printers the server shows it. That holds whatever role an operator granted the extension.
+  One thing is the server's and not decided here: an extension may pass on the name of the
+  person whose request it is serving, and that call arrives as the person's own. Approve a
+  call to this extension only for an extension you trust with what its users may do here.
 - **The people.** An administrator is told everybody. A person who operates the extension is
   told the people of the printers the server shows them: whoever a print there is attributed
   to, whoever its prints default to, and themselves. Anybody else is told themselves.
@@ -240,7 +243,7 @@ To run a build of your own instead of the marketplace's release:
 
 ```bash
 make release   # release/: module.yaml, ui/, one binary per platform
-prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.4 -config <your config.yaml> -from release -approve
+prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.2.0 -config <your config.yaml> -from release -approve
 ```
 
 `make install` does the same into a throwaway server under `bin/try` and prints how to start it.
@@ -279,7 +282,12 @@ prusa-connect module add github.com/hanzov69/pcl-usage-accounting@0.1.4 -config 
   not counted.
 - Filament is costed, and electricity where Connect Power Control meters the plug. Machine
   time and fees are not.
-- Connect Power Control has been tested with simulated plugs, not yet with a real one.
+- A print is entered when the server says it ended. One whose end the server never reports,
+  as may happen to a printer switched off in the middle of a print, stays listed as on the bed
+  and is not entered. This has not been seen on a farm yet.
+- Every cost is shown in the `currency` set now. Changing that setting relabels the costs
+  entered before and converts nothing. Electricity that Connect Power Control priced in
+  another currency is added as the same money, and the Prints view says so to an operator.
 - The server offers no place for an extension to add a column to its Jobs page, so a print's
   owner and cost are shown on the Accounting page and on the printer's own page.
 

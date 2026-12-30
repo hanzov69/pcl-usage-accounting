@@ -15,31 +15,25 @@
           },
           "code": {
             "type": "string",
-            "description": "The module's own code. It is outside the core's registry, so it starts with the module's short name.",
+            "description": "The module's own code: its namespace, a slash, and the reason, such as com.github.aux.hanzov69.pcl-usage-accounting/JOB_NOT_FOUND.",
             "enum": [
-              "materials/ACCESS_UNKNOWN",
-              "materials/BUSY",
-              "materials/CATALOGUE_MANAGED",
-              "materials/IMPORT_RUNNING",
-              "materials/INVALID_QUERY",
-              "materials/LOCATIONS_FULL",
-              "materials/LOCATION_INVALID",
-              "materials/LOCATION_TAKEN",
-              "materials/MATERIAL_INVALID",
-              "materials/MATERIAL_IN_USE",
-              "materials/MERGE_REFUSED",
-              "materials/NOT_FOUND",
-              "materials/NOT_OPERATOR",
-              "materials/NOT_REPORTED",
-              "materials/NO_PRINCIPAL",
-              "materials/SHELF_FULL",
-              "materials/SPOOL_ARCHIVED",
-              "materials/SPOOL_ASSIGNED",
-              "materials/SPOOL_INVALID",
-              "materials/SPOOL_ON_ANOTHER_TOOL",
-              "materials/STORE_FAILED",
-              "materials/TOOL_REFUSED",
-              "materials/UPLOAD_NOT_APPROVED"
+              "com.github.aux.hanzov69.pcl-usage-accounting/ACCESS_UNKNOWN",
+              "com.github.aux.hanzov69.pcl-usage-accounting/CALLER_UNKNOWN",
+              "com.github.aux.hanzov69.pcl-usage-accounting/INTERNAL",
+              "com.github.aux.hanzov69.pcl-usage-accounting/INVALID_REQUEST",
+              "com.github.aux.hanzov69.pcl-usage-accounting/JOB_NOT_FOUND",
+              "com.github.aux.hanzov69.pcl-usage-accounting/JOB_NOT_SETTLED",
+              "com.github.aux.hanzov69.pcl-usage-accounting/LINE_NOT_FOUND",
+              "com.github.aux.hanzov69.pcl-usage-accounting/NOT_CONFIGURED",
+              "com.github.aux.hanzov69.pcl-usage-accounting/NOT_YOUR_PRINT",
+              "com.github.aux.hanzov69.pcl-usage-accounting/OPERATOR_ONLY",
+              "com.github.aux.hanzov69.pcl-usage-accounting/PAGE_TOO_LARGE",
+              "com.github.aux.hanzov69.pcl-usage-accounting/PEOPLE_ONLY",
+              "com.github.aux.hanzov69.pcl-usage-accounting/PRICED_LINE",
+              "com.github.aux.hanzov69.pcl-usage-accounting/PRINTER_NOT_FOUND",
+              "com.github.aux.hanzov69.pcl-usage-accounting/ROUTE_NOT_FOUND",
+              "com.github.aux.hanzov69.pcl-usage-accounting/RULE_NOT_FOUND",
+              "com.github.aux.hanzov69.pcl-usage-accounting/TOO_MANY_CLAIMS"
             ]
           },
           "title": {
@@ -274,7 +268,7 @@
           },
           "mm": {
             "type": "number",
-            "description": "The filament fed, in millimetres."
+            "description": "The filament fed, in millimeters."
           },
           "grams": {
             "type": "number",
@@ -1067,7 +1061,7 @@
   },
   "info": {
     "title": "usage-accounting",
-    "version": "0.1.4",
+    "version": "0.2.0",
     "description": "The routes usage-accounting serves. Every path is relative to the mount the host assigns, and the host serves this document rebased under it at \u003cmount\u003e/openapi.json. Money is a whole number of micros, millionths of the currency unit."
   },
   "openapi": "3.1.0",

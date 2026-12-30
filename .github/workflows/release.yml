@@ -16,7 +16,7 @@ jobs:
       core-ref: v0.1.0-beta.3 # Prusa Connect into .core/, until the SDK is published
     # The environment `release` holds PRUSA_CONNECT_EXTENSION_SIGNING_KEY. Pass it
     # by name: `secrets: inherit` does not reach the builder, which lives in
-    # another organisation (prusa3d).
+    # another organization (prusa3d).
     secrets:
       PRUSA_CONNECT_EXTENSION_SIGNING_KEY: ${{ secrets.PRUSA_CONNECT_EXTENSION_SIGNING_KEY }}
     permissions:
